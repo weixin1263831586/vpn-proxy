@@ -139,7 +139,7 @@ if ($LASTEXITCODE -ne 0) { throw "Installer download failed" }; & ([scriptblock]
 
 Bash 安装器配置当前终端和后续 Bash；Windows 安装器配置当前进程和用户环境，`-SystemProxy` 额外设置 Windows 用户代理。两者先验证代理连通性再写入配置，并保留恢复备份；安装后自动测试。已运行的其他终端或应用可能需要重开。
 
-`no_proxy` 保留已有条目并合并配置中的内网地址。旧版 curl 可能不支持 CIDR 绕过，应显式添加实际内网 IP/域名；备份恢复、SSH 安装和参数覆盖见[操作说明](docs/operations.md)。
+`no_proxy` 保留已有条目并合并配置中的内网地址。绕过按 URL 中的主机名匹配，不看解析出的 IP，因此通过域名访问的内网服务（如 `codeindex.rock-chips.com`）需把域名本身加入 `no_proxy`；旧版 curl 可能不支持 CIDR 绕过，应显式添加实际内网 IP/域名。备份恢复、SSH 安装和参数覆盖见[操作说明](docs/operations.md)。
 
 
 运行 `bash check-client.sh` 时会在代理服务器本机自动选择回环健康监听端口，避免把本机访问错误地当成外部白名单客户端；在其他电脑上仍使用对外代理端口。可显式传入代理 URL 覆盖自动选择。网络传输错误默认重试一次（可用 `RK_VPN_CHECK_RETRIES=1` 关闭重试），目标站点的有效 HTTP 400/403 不等于代理转发失败。

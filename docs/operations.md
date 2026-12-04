@@ -100,7 +100,10 @@ source ~/.config/rk-vpn-proxy/env.sh
 curl -I https://www.google.com
 ```
 
-默认 `no_proxy` 包含回环地址和 RFC1918 CIDR，保留用户原条目。注意 **curl 7.86.0 之前的版本不支持 NO_PROXY 中的 CIDR 写法**（如 Ubuntu 22.04 自带的 7.81.0），这些网段条目在旧客户端上不生效，访问内网 Git/Gerrit/Redmine 等服务会意外经过代理，并被 Squid 的私网目标 ACL 拒绝（403 ERR_ACCESS_DENIED）。旧版 curl 客户端应把实际内网服务的主机名或 IP 通过 `RK_VPN_NO_PROXY` 或配置文件显式加入 `no_proxy`，并先在客户端验证：
+默认 `no_proxy` 包含回环地址和 RFC1918 CIDR，保留用户原条目。配置绕过列表时注意：
+
+- **绕过匹配针对 URL 中的主机名，不看解析出的 IP。** 内网服务若通过域名访问（例如 `codeindex.rock-chips.com` 解析到 10.10.11.5），`10.0.0.0/8` 之类的网段条目不会命中，必须把**域名本身**加入 `no_proxy`（配置文件或 `RK_VPN_NO_PROXY`），推荐带前导点的后缀写法 `.rock-chips.com`，curl、Chromium 和 Python 都按后缀匹配，且同时覆盖裸域名和所有子域名。
+- **curl 7.86.0 之前的版本不支持 NO_PROXY 中的 CIDR 写法**（如 Ubuntu 22.04 自带的 7.81.0），这些网段条目在旧客户端上不生效，访问内网 Git/Gerrit/Redmine 等服务会意外经过代理，并被 Squid 的私网目标 ACL 拒绝（403 ERR_ACCESS_DENIED）。旧版 curl 客户端应把实际内网服务的主机名或 IP 通过 `RK_VPN_NO_PROXY` 或配置文件显式加入 `no_proxy`，并先在客户端验证：
 
 ```bash
 curl --version | head -1
@@ -108,7 +111,9 @@ curl --version | head -1
 curl -v -I --max-time 10 http://10.10.10.4/ 2>&1 | grep -E 'Uses proxy|Trying'
 ```
 
-Windows 系统代理的绕过列表不自动转换 CIDR，应添加具体内网域名/IP。Git、Java、APT 等应用若另有显式代理配置，应按该应用的实际配置方式处理。
+Windows 系统代理的绕过列表不自动转换 CIDR，应添加具体内网域名/IP；安装器会把 `.example.com` 形式的条目同时写入 `*.example.com`（WinINet/浏览器）和 `.example.com`（curl.exe/WSL）。Git、Java、APT 等应用若另有显式代理配置，应按该应用的实际配置方式处理。
+
+**WSL 注意**：Windows 11 的新版 WSL 默认开启 `autoProxy`，发行版启动时会把 Windows 系统代理及绕过列表原样导入为 WSL 内的 `http_proxy`/`no_proxy`，因此 `10.*`、`<local>` 这类 Windows 通配写法会出现在 `NO_PROXY` 里，而 curl 并不识别它们。在 Windows 绕过列表中加入内网域名（上一种方式，执行 `wsl --terminate <发行版名>` 重启后生效）即可；若希望 WSL 完全改用本项目的 `install.sh`，可在 `%USERPROFILE%\.wslconfig` 中设置 `[wsl2]` 下的 `autoProxy=false`。
 
 推荐使用 SSH 获取同一个安装脚本。核对 SSH 主机密钥，按实际账户执行。下载失败时同样返回非零：
 
