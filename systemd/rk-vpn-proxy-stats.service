@@ -5,7 +5,10 @@ Wants=rk-vpn-proxy.service
 
 [Service]
 Type=simple
-User=root
+# Dedicated account in the rk-vpn-proxy group: the access log stays 0640
+# rk-vpn-proxy:rk-vpn-proxy and `ss` socket listing needs no privileges.
+User=rk-vpn-stats
+Group=rk-vpn-proxy
 ExecStart=/usr/local/libexec/rk-vpn-proxy-client-stats --serve --config /etc/rk-vpn-proxy/config.json
 Restart=on-failure
 RestartSec=5s
@@ -13,6 +16,16 @@ NoNewPrivileges=yes
 ProtectSystem=strict
 ProtectHome=yes
 PrivateTmp=yes
+PrivateDevices=yes
+ProtectClock=yes
+ProtectControlGroups=yes
+ProtectKernelLogs=yes
+ProtectKernelModules=yes
+ProtectKernelTunables=yes
+RestrictNamespaces=yes
+RestrictRealtime=yes
+LockPersonality=yes
+SystemCallArchitectures=native
 RestrictAddressFamilies=AF_UNIX AF_INET AF_INET6 AF_NETLINK
 # Loopback-only listener; access through an SSH tunnel, not the network.
 

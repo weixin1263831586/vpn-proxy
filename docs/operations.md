@@ -23,7 +23,7 @@
 | `test_url` | 客户端安装时验证的 HTTPS 地址 |
 | `no_proxy` | 合并进客户端 `no_proxy` 的默认条目 |
 
-配置顶层必须是 JSON 对象；地址、接口和测试 URL 必须是字符串，`allowed_clients`、`dns_nameservers`、`no_proxy` 必须是字符串数组。客户端网段会规范化并去重；测试 URL 必须使用 HTTPS，不能包含账号密码、空白或控制字符，端口须有效。
+配置顶层必须是 JSON 对象；地址、接口和测试 URL 必须是字符串，`allowed_clients`、`dns_nameservers`、`no_proxy` 必须是字符串数组。客户端网段会规范化并去重；测试 URL 必须使用 HTTPS，不能包含账号密码、空白或控制字符，端口须有效。`no_proxy` 条目在 Linux 客户端上按主机名后缀或地址/CIDR 匹配，含 `*` 或 `<local>` 的 Windows 通配写法不会被识别，因此配置校验会直接拒绝它们。
 
 默认白名单只显式授权当前已知的编译服务器：`10.10.10.206/32`、`172.16.14.66/32`。新增客户端时应修改 `allowed_clients` 显式列出其地址或网段，不要直接放开整个 RFC1918。公网来源需显式开启，默认拒绝；`0.0.0.0/0`、`::/0` 始终被拒绝。若确需支持多个办公网段，使用类似下面的部署示例（不是默认策略，仍应按实际授权范围收窄）：
 
@@ -107,9 +107,11 @@ curl -I https://www.google.com
 
 ```bash
 curl --version | head -1
-# 替换为真实内网地址；Trying 后是代理地址说明仍会经过代理，是目标地址则已绕过
-curl -v -I --max-time 10 http://10.10.10.4/ 2>&1 | grep -E 'Uses proxy|Trying'
+# 替换为真实内网地址；remote_ip 是代理地址说明仍会经过代理，是目标地址则已绕过
+curl -sS -o /dev/null -w '%{http_code} %{remote_ip}\n' --max-time 10 -I https://codeindex.rock-chips.com/
 ```
+
+`%{remote_ip}` 比观察 `curl -v` 的 `Trying` 行可靠：它直接给出本次请求实际连接（或经代理连接）的对端地址，脚本里也能直接断言。配置文件中的 `no_proxy` 会被校验，含 `*` 或 `<local>` 的 Windows 通配写法在 Linux 客户端上永远不命中，因此部署时直接拒绝，避免下发一条“看起来配了、实际不生效”的绕过规则。
 
 Windows 系统代理的绕过列表不自动转换 CIDR，应添加具体内网域名/IP；安装器会把 `.example.com` 形式的条目同时写入 `*.example.com`（WinINet/浏览器）和 `.example.com`（curl.exe/WSL）。Git、Java、APT 等应用若另有显式代理配置，应按该应用的实际配置方式处理。
 
@@ -152,13 +154,15 @@ $proxyScript = curl.exe --noproxy "*" -fsSL http://172.16.14.233:8089/install.ps
 if ($LASTEXITCODE -ne 0) { throw "Installer download failed" }; & ([scriptblock]::Create(($proxyScript -join "`n"))) -SystemProxy
 ```
 
-只需要 curl/Git 等终端工具时去掉 `-SystemProxy`。可以通过 `-ProxyUrl`、`-TestUrl`、`-NoProxy` 覆盖默认参数，也支持与 Bash 一致的 `RK_VPN_*` 环境变量。
+只需要 curl/Git 等终端工具时去掉 `-SystemProxy`。可以通过 `-ProxyUrl`、`-TestUrl`、`-NoProxy` 覆盖默认参数，也支持与 Bash 一致的 `RK_VPN_*` 环境变量。需要让 Windows 上的证书吊销检查也能出网时（见下文 `-WinHttpProxy`），在**管理员 PowerShell** 中追加该开关。
 
 安装流程先通过显式代理验证 CONNECT、TLS 及目标的 2xx/3xx 响应。成功后将 `http_proxy`、`https_proxy`、`no_proxy` 写入当前进程及当前用户环境，清除当前用户的 `all_proxy`，最后自动执行 `curl.exe -I` 测试。
 
 Windows 环境变量名不区分大小写。当前 PowerShell 会立即生效；持久配置供新启动的应用继承，已运行的终端、IDE 等可能需要完全退出后重开。Windows PowerShell 5.1 中的 `curl` 可能是命令别名，文档统一使用 `curl.exe`。
 
-`-SystemProxy` 额外配置 HKCU 的 Windows 用户代理，保存并移除当前 PAC URL，通知 WinINet 刷新。它不配置计算机级 WinHTTP 代理，也不转发全系统 TCP/UDP。Windows 绕过列表保留原条目并合并具体地址，`no_proxy` 中的 CIDR 不自动转换成 Windows 绕过规则。
+`-SystemProxy` 额外配置 HKCU 的 Windows 用户代理，保存并移除当前 PAC URL，通知 WinINet 刷新。它不转发全系统 TCP/UDP。Windows 绕过列表保留原条目并合并具体地址，`no_proxy` 中的 CIDR 不自动转换成 Windows 绕过规则。
+
+`-WinHttpProxy` 额外配置**计算机级 WinHTTP 代理**（`netsh winhttp set proxy`），必须用管理员 PowerShell 执行。仅在主机只能经本代理访问外网时才需要：Windows 的证书吊销检查（cryptnet）走机器级 WinHTTP 而不是用户代理，未配置时 Schannel 类工具（`curl.exe`、部分 PowerShell 版本）会报 `CRYPT_E_REVOCATION_OFFLINE`，而浏览器、Git for Windows（OpenSSL）和 WSL 内的 curl 不受影响。WinHTTP 的绕过列表只接受主机名、通配符和 `<local>`，因此安装器只复制具体地址，跳过 CIDR 与 `.domain` 后缀；`-Uninstall` 会用 `netsh winhttp reset proxy` 还原为直连，并把修改前的原文打印出来供人工核对。
 
 若 Clash Verge 等程序正在接管 Windows 系统代理，应先停止其接管，避免再次覆盖本项目设置。浏览器有独立代理配置或受到策略管理时，需按该应用实际设置处理。
 
@@ -254,8 +258,28 @@ ssh -L 17898:127.0.0.1:17898 <user>@<proxy-host>
 ```
 
 - 不监听外网地址、无需防火墙放行，统计信息默认仅服务器管理员可见；`stats_enabled=false` 可整体停用（停装 UFW 规则与服务）。
+- 统计服务以专用账号 `rk-vpn-stats`（属组 `rk-vpn-proxy`）运行，不再需要 root：`ss` 免权限即可列出套接字，访问日志保持 `0640 rk-vpn-proxy:rk-vpn-proxy` 可读。手工排查时可用 `sudo -u rk-vpn-stats` 复现服务视角。
 - 手动启动（源码树或临时检查）：`sudo /usr/local/libexec/rk-vpn-proxy-client-stats --serve [--bind 127.0.0.1 --port 17898]`。
 - `GET /api/stats` 返回与 `--json` 相同的数据；页面与接口都只做读取，不改变代理状态。
+
+### 本地启停控制（供 GMS 等消费方）
+
+`install.sh` 会把固定动作的 `start`/`stop` 处理器安装为 `/usr/local/libexec/rk-vpn-proxy-control-handler`：`start` 先启防火墙再启代理，`stop` 只停代理、保留防火墙的断网保护。消费方（如 GMS Controller）只需用一个 socket 激活单元调用它，运行账号无需 sudo，也不必各自维护命令顺序：
+
+```ini
+# <consumer>-vpn-proxy-control.socket / @.service
+[Socket]
+ListenStream=/run/<consumer>-vpn-proxy-control.sock
+SocketUser=<consumer-account>
+SocketMode=0600
+Accept=yes
+[Service]
+ExecStart=/usr/local/libexec/rk-vpn-proxy-control-handler
+StandardInput=socket
+StandardOutput=socket
+```
+
+不要为启停代理另行下发 `systemctl` 的免密 sudo 规则：那等于把代理和生产防护的启停权交给了任意能以该账号执行命令的场景。
 
 ### 验证
 

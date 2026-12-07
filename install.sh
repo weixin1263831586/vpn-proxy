@@ -52,6 +52,12 @@ if ! id rk-vpn-proxy >/dev/null 2>&1; then
     useradd --system --user-group --no-create-home --home-dir /nonexistent \
         --shell /usr/sbin/nologin rk-vpn-proxy
 fi
+# The statistics dashboard only lists sockets and reads the proxy access log,
+# so it runs as this dedicated user (primary group rk-vpn-proxy) instead of root.
+if ! id rk-vpn-stats >/dev/null 2>&1; then
+    useradd --system --gid rk-vpn-proxy --no-create-home --home-dir /nonexistent \
+        --shell /usr/sbin/nologin rk-vpn-stats
+fi
 if ! id rk-vpn-health >/dev/null 2>&1; then
     useradd --system --user-group --no-create-home --home-dir /nonexistent \
         --shell /usr/sbin/nologin rk-vpn-health
@@ -88,6 +94,10 @@ install -m 0755 "$source_dir/scripts/health.sh" /usr/local/libexec/rk-vpn-proxy-
 install -m 0755 "$source_dir/scripts/client_stats.py" /usr/local/libexec/rk-vpn-proxy-client-stats
 # Install the root-owned access-control helper; it is never writable by GMS.
 install -m 0755 "$source_dir/scripts/client_control.py" /usr/local/libexec/rk-vpn-proxy-client-control
+# Fixed-action start/stop handler for a consumer's socket-activated control API
+# (for example the GMS Controller). Shipping it here keeps the command order in
+# one place instead of duplicating it in every consumer installer.
+install -m 0755 "$source_dir/scripts/control_handler.sh" /usr/local/libexec/rk-vpn-proxy-control-handler
 # Re-apply explicit client disables saved from the previous deployment before
 # parsing/restarting Squid. This is inside install.sh's rollback transaction.
 python3 -B /usr/local/libexec/rk-vpn-proxy-client-control sync

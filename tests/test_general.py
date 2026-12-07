@@ -96,6 +96,25 @@ class GeneralDeploymentTests(unittest.TestCase):
                 with self.assertRaises(ValueError):
                     load_config(path)
 
+    def test_config_rejects_windows_style_no_proxy_entries(self):
+        # "10.*" and "<local>" match on Windows but never on Linux clients;
+        # accepting them would advertise a bypass that silently does not work.
+        for entry in ("10.*", "172.16.*", "<local>", "<-loopback>"):
+            with self.subTest(entry=entry), tempfile.TemporaryDirectory() as directory:
+                config = load_config()
+                config["no_proxy"] = ["localhost", entry]
+                path = Path(directory) / "config.json"
+                path.write_text(json.dumps(config))
+                with self.assertRaises(ValueError):
+                    load_config(path)
+        for entry in (".rock-chips.com", "192.168.0.0/16", "git.internal", "::1"):
+            with self.subTest(entry=entry), tempfile.TemporaryDirectory() as directory:
+                config = load_config()
+                config["no_proxy"] = ["localhost", entry]
+                path = Path(directory) / "config.json"
+                path.write_text(json.dumps(config))
+                self.assertIn(entry, load_config(path)["no_proxy"])
+
     def test_duplicate_client_networks_are_normalized(self):
         with tempfile.TemporaryDirectory() as directory:
             config = load_config()

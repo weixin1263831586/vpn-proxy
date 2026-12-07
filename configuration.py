@@ -77,9 +77,18 @@ def load_config(path=None):
         raise ValueError("test_url must be an HTTPS URL")
     if url.port is not None and not 1 <= url.port <= 65535:
         raise ValueError("test_url has an invalid port")
-    if any(not isinstance(host, str) or any(char.isspace() for char in host) or "," in host
-           for host in config["no_proxy"]):
-        raise ValueError("no_proxy must contain individual hosts or networks")
+    for host in config["no_proxy"]:
+        if (not isinstance(host, str) or any(char.isspace() for char in host)
+                or "," in host):
+            raise ValueError("no_proxy must contain individual hosts or networks")
+        # Windows/WinINet wildcards ("10.*") and "<local>" never match in curl,
+        # Chromium or Python, so accepting them would advertise a bypass that
+        # silently does not exist on Linux clients. Use ".example.com" suffix
+        # form for domains and real addresses or CIDRs for networks.
+        if "*" in host or (host.startswith("<") and host.endswith(">")):
+            raise ValueError(f"no_proxy entry {host!r} uses Windows-style syntax "
+                             "that Linux clients cannot match; use .example.com "
+                             "or an address/CIDR instead")
     return config
 
 

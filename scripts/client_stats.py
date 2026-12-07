@@ -7,8 +7,10 @@ Two read-only sources, no traffic is generated:
 - the Squid access log: per-client requests, bytes, errors and last activity
   inside a recent time window, including denied sources outside the ACL.
 
-Run as root on the deployed host (unprivileged users cannot see other
-processes' sockets or read the proxy logs). Never sends any packet.
+Run as the dedicated `rk-vpn-stats` service account (member of the
+`rk-vpn-proxy` group, so the access log is readable). It needs no root:
+`ss` socket listing works unprivileged and it never inspects other
+processes. Never sends any packet.
 
 `--serve` additionally runs a dialog-style web dashboard: a single page that
 pops the client statistics up in a centered overlay and refreshes itself. It

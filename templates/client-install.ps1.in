@@ -5,6 +5,7 @@ param(
     [string]$TestUrl = @@TEST_URL@@,
     [string]$NoProxy = @@NO_PROXY@@,
     [switch]$SystemProxy,
+    [switch]$WinHttpProxy,
     [switch]$Uninstall
 )
 
@@ -85,6 +86,15 @@ if ($Uninstall) {
             }
         }
     }
+    if ($state.WinHttpProxyChanged) {
+        # The machine-wide WinHTTP state was changed with -WinHttpProxy; restore
+        # direct access and show the previous text for manual reconciliation.
+        [void](& netsh.exe winhttp reset proxy)
+        if ($state.WinHttpProxyBefore) {
+            Write-Host "Previous WinHTTP configuration (restore manually if it was not direct access):"
+            Write-Host $state.WinHttpProxyBefore
+        }
+    }
     Notify-RKProxyChange ([bool]$state.SystemProxyChanged)
     $archive = Join-Path $stateDirectory ("restored-{0}.json" -f [Guid]::NewGuid().ToString('N'))
     Move-Item -LiteralPath $backupPath -Destination $archive
@@ -102,6 +112,15 @@ if (-not $proxyUri.IsAbsoluteUri -or $proxyUri.Scheme -notin @('http', 'https') 
 }
 if (([Uri]$TestUrl).Scheme -ne 'https') { throw 'TestUrl must use HTTPS.' }
 if ($SystemProxy -and $proxyUri.Scheme -ne 'http') { throw 'SystemProxy requires an http:// proxy URL.' }
+if ($WinHttpProxy) {
+    if ($proxyUri.Scheme -ne 'http') { throw 'WinHttpProxy requires an http:// proxy URL.' }
+    # WinHTTP is machine-wide, so this cannot be a per-user setting.
+    $identity = [Security.Principal.WindowsIdentity]::GetCurrent()
+    if (-not ([Security.Principal.WindowsPrincipal]$identity).IsInRole(
+            [Security.Principal.WindowsBuiltInRole]::Administrator)) {
+        throw 'WinHttpProxy changes the machine-wide WinHTTP proxy and requires an elevated PowerShell.'
+    }
+}
 [void](Get-Command curl.exe -ErrorAction Stop)
 
 Write-Host "Checking proxy: $ProxyUrl"
@@ -166,6 +185,26 @@ if ($SystemProxy) {
     [void](New-ItemProperty -Path $registryPath -Name ProxyServer -Value $proxyUri.Authority -PropertyType String -Force)
     [void](New-ItemProperty -Path $registryPath -Name ProxyOverride -Value ($windowsBypass -join ';') -PropertyType String -Force)
     Remove-ItemProperty -Path $registryPath -Name AutoConfigURL -ErrorAction SilentlyContinue
+}
+if ($WinHttpProxy) {
+    # Certificate revocation lookups go through the machine-wide WinHTTP proxy,
+    # not the WinINet user proxy. Hosts that only reach the internet through the
+    # proxy otherwise fail Schannel tools (curl.exe) with
+    # CRYPT_E_REVOCATION_OFFLINE while browsers keep working.
+    if (-not $state.WinHttpProxyChanged) {
+        $state | Add-Member -NotePropertyName WinHttpProxyBefore -Force `
+            -NotePropertyValue ((& netsh.exe winhttp show proxy) -join "`n")
+        $state | Add-Member -NotePropertyName WinHttpProxyChanged -NotePropertyValue $true -Force
+        Save-RKState $state
+    }
+    # WinHTTP understands host names, wildcards and <local> only; CIDRs and
+    # leading-dot domain suffixes are not bypass entries there.
+    $winHttpBypass = (@('<local>') + @($bypass | Where-Object {
+        $_ -notmatch '/' -and -not $_.StartsWith('.')
+    })) -join ';'
+    & netsh.exe winhttp set proxy "proxy-server=$($proxyUri.Authority)" "bypass-list=$winHttpBypass" | Out-Null
+    if ($LASTEXITCODE -ne 0) { throw 'netsh winhttp set proxy failed.' }
+    Write-Host "Installed machine-wide WinHTTP proxy: $($proxyUri.Authority)"
 }
 Notify-RKProxyChange ([bool]$SystemProxy)
 Write-Host "Installed current-user proxy: $ProxyUrl"

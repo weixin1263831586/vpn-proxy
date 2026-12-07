@@ -137,7 +137,7 @@ $proxyScript = curl.exe --noproxy "*" -fsSL http://172.16.14.233:8089/install.ps
 if ($LASTEXITCODE -ne 0) { throw "Installer download failed" }; & ([scriptblock]::Create(($proxyScript -join "`n"))) -SystemProxy
 ```
 
-Bash 安装器配置当前终端和后续 Bash；Windows 安装器配置当前进程和用户环境，`-SystemProxy` 额外设置 Windows 用户代理。两者先验证代理连通性再写入配置，并保留恢复备份；安装后自动测试。已运行的其他终端或应用可能需要重开。
+Bash 安装器配置当前终端和后续 Bash；Windows 安装器配置当前进程和用户环境，`-SystemProxy` 额外设置 Windows 用户代理，`-WinHttpProxy`（需管理员 PowerShell）额外设置计算机级 WinHTTP 代理，让证书吊销检查也能出网。两者先验证代理连通性再写入配置，并保留恢复备份；安装后自动测试。已运行的其他终端或应用可能需要重开。
 
 `no_proxy` 保留已有条目并合并配置中的内网地址。绕过按 URL 中的主机名匹配，不看解析出的 IP，因此通过域名访问的内网服务（如 `codeindex.rock-chips.com`）需把域名本身加入 `no_proxy`；旧版 curl 可能不支持 CIDR 绕过，应显式添加实际内网 IP/域名。备份恢复、SSH 安装和参数覆盖见[操作说明](docs/operations.md)。
 
