@@ -4,6 +4,7 @@ import ipaddress
 import json
 from pathlib import Path
 import tempfile
+from types import SimpleNamespace
 from unittest.mock import patch
 import unittest
 
@@ -91,6 +92,104 @@ class ClientControl(unittest.TestCase):
             link.symlink_to(path)
             with self.assertRaises(ValueError):
                 CC.read_disabled(link)
+
+
+class Renderer:
+    """Stand-in for the deployed build-installer.py renderer."""
+
+    @staticmethod
+    def render(config):
+        clients = " ".join(config["allowed_clients"])
+        return {
+            "squid.conf": SAMPLE.replace("acl allowed_clients src 172.16.0.0/16",
+                                         f"acl allowed_clients src {clients}"),
+            "runtime.env": f"ALLOWED_CLIENTS='{clients}'\n",
+            "client-install.sh": "ignored",
+            "client-install.ps1": "ignored",
+        }
+
+
+class AllowlistEditing(unittest.TestCase):
+    def setUp(self):
+        self.directory = tempfile.TemporaryDirectory()
+        home = Path(self.directory.name)
+        self.config = home / "config.json"
+        self.squid = home / "squid.conf"
+        self.runtime = home / "runtime.env"
+        self.state = home / "disabled_clients.json"
+        self.lock = home / "lock"
+        self.config.write_text(json.dumps({"allowed_clients": ["172.16.0.0/16"]}))
+        self.squid.write_text(SAMPLE)
+        self.runtime.write_text("ALLOWED_CLIENTS='172.16.0.0/16'\n")
+        self.patches = [
+            patch.object(CC, "CONFIGFILE", self.config),
+            patch.object(CC, "SQUIDFILE", self.squid),
+            patch.object(CC, "RUNTIMEFILE", self.runtime),
+            patch.object(CC, "STATEFILE", self.state),
+            patch.object(CC, "DEPLOY_LOCK", self.lock),
+            patch.object(CC, "load_renderer", return_value=Renderer),
+            patch.object(CC, "run"),
+            patch.object(CC, "sync_ufw"),
+            patch.object(CC, "restart_proxy_stack"),
+            patch.object(CC, "STAGING_ROOT", Path(self.directory.name)),
+        ]
+        for item in self.patches:
+            item.start()
+
+    def tearDown(self):
+        for item in reversed(self.patches):
+            item.stop()
+        self.directory.cleanup()
+
+    def test_exact_ip_is_normalized_and_written_to_every_artifact(self):
+        result = CC.set_allow("allow-add", "172.16.14.138")
+        self.assertEqual(result["client"], "172.16.14.138/32")
+        self.assertEqual(result["allowed_clients"], ["172.16.0.0/16", "172.16.14.138/32"])
+        self.assertIn("acl allowed_clients src 172.16.0.0/16 172.16.14.138/32",
+                      self.squid.read_text())
+        self.assertIn("ALLOWED_CLIENTS='172.16.0.0/16 172.16.14.138/32'",
+                      self.runtime.read_text())
+        self.assertEqual(json.loads(self.config.read_text())["allowed_clients"],
+                         ["172.16.0.0/16", "172.16.14.138/32"])
+        CC.sync_ufw.assert_called_once()
+        CC.restart_proxy_stack.assert_called_once()
+
+    def test_render_restores_the_deny_block_from_persisted_state(self):
+        self.state.write_text('{"version":1,"disabled_clients":["172.16.14.66"]}')
+        CC.set_allow("allow-add", "172.16.14.138/32")
+        text = self.squid.read_text()
+        self.assertIn("acl disabled_clients src 0.0.0.0/32 172.16.14.66", text)
+        self.assertLess(text.index("http_access deny disabled_clients"),
+                        text.index("http_access allow allowed_clients"))
+
+    def test_duplicate_add_and_missing_remove_are_refused(self):
+        with self.assertRaises(ValueError):
+            CC.set_allow("allow-add", "172.16.0.0/16")
+        with self.assertRaises(ValueError):
+            CC.set_allow("allow-remove", "10.9.9.9")
+        CC.restart_proxy_stack.assert_not_called()
+
+    def test_removing_the_last_network_is_refused(self):
+        with self.assertRaises(ValueError):
+            CC.set_allow("allow-remove", "172.16.0.0/16")
+        self.assertEqual(json.loads(self.config.read_text())["allowed_clients"],
+                         ["172.16.0.0/16"])
+
+    def test_dangerous_networks_are_refused(self):
+        for bad in ("0.0.0.0/0", "127.0.0.1", "0.0.0.0", "8.8.8.8",
+                    "8.8.0.0/16", "1.2.3.4", "172.16.14.138/33", "nonsense"):
+            with self.subTest(bad=bad), self.assertRaises(ValueError):
+                CC.set_allow("allow-add", bad)
+        self.assertEqual(json.loads(self.config.read_text())["allowed_clients"],
+                         ["172.16.0.0/16"])
+
+    def test_failed_restart_restores_every_artifact(self):
+        before = (self.config.read_text(), self.squid.read_text(), self.runtime.read_text())
+        CC.restart_proxy_stack.side_effect = RuntimeError("proxy did not start")
+        with self.assertRaises(RuntimeError):
+            CC.set_allow("allow-add", "172.16.14.138")
+        self.assertEqual((self.config.read_text(), self.squid.read_text(),
+                          self.runtime.read_text()), before)
 
 
 if __name__ == "__main__":

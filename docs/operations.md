@@ -366,3 +366,32 @@ GMS Controller 的管理员二次验证后才可调用这些操作。只允许�
 
 该开关以**源 IP**为粒度，NAT 后多个用户共享同一 IP 时会一起受影响；
 不会断开设备 VPN、修改 Windows/Ubuntu 系统代理，也不能替代身份认证。
+
+### 授权网段增删（GMS 管理弹框）
+
+同一个 root-owned helper 还提供两个固定动作，用于增删 `allowed_clients`：
+
+```bash
+sudo /usr/local/libexec/rk-vpn-proxy-client-control allow-add 172.16.14.138
+sudo /usr/local/libexec/rk-vpn-proxy-client-control allow-remove 172.16.14.138
+```
+
+传入单个 IP 时归一化为 `/32`（IPv6 为 `/128`），也可传入内网 CIDR。以下输入一律拒绝：
+`0.0.0.0/0`、回环与未指定网段、包含出口探测地址（`8.8.8.8` / `2606:4700:4700::1111`）的网段、
+以及未经 `allow_public_clients` 显式开启的公网网段；删除最后一个授权网段同样被拒绝。
+重复添加与删除不存在的项不会静默成功。
+
+该动作会从 `/etc/rk-vpn-proxy/config.json` 重新渲染 `squid.conf` 与 `runtime.env`，
+重新套用 `disabled_clients` 禁用块，同步 UFW 规则，并按 `firewall → proxy` 的顺序重启
+两个服务——逐客户端策略路由在防火墙启动时读入，热加载不足以生效。
+**因此现有代理连接会中断数秒。** 任一步失败都会还原三份文件并再次尝试恢复服务，不会报告成功。
+
+最小 sudoers 规则在既有两条之外新增：
+
+```sudoers
+GMS_SERVICE_USER ALL=(root) NOPASSWD: /usr/local/libexec/rk-vpn-proxy-client-control allow-add *, /usr/local/libexec/rk-vpn-proxy-client-control allow-remove *
+```
+
+helper 依赖安装时一并部署的 `/usr/local/lib/rk-vpn-proxy/build-installer.py` 与
+`templates/`（渲染）及 `/usr/local/libexec/rk-vpn-proxy-deployment`（UFW 同步）；
+缺失时动作直接失败并提示重新运行 `install.sh`，不会退化为自行拼装的配置。

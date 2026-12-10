@@ -94,6 +94,10 @@ install -m 0755 "$source_dir/scripts/health.sh" /usr/local/libexec/rk-vpn-proxy-
 install -m 0755 "$source_dir/scripts/client_stats.py" /usr/local/libexec/rk-vpn-proxy-client-stats
 # Install the root-owned access-control helper; it is never writable by GMS.
 install -m 0755 "$source_dir/scripts/client_control.py" /usr/local/libexec/rk-vpn-proxy-client-control
+# The helper adds/removes authorized client networks by re-rendering the
+# deployed artifacts, so it needs the same renderer and ufw synchronization used
+# by this installer. Deploying the shared modules keeps one rendering source.
+install -m 0755 "$source_dir/scripts/deployment.py" /usr/local/libexec/rk-vpn-proxy-deployment
 # Fixed-action start/stop handler for a consumer's socket-activated control API
 # (for example the GMS Controller). Shipping it here keeps the command order in
 # one place instead of duplicating it in every consumer installer.
@@ -101,8 +105,10 @@ install -m 0755 "$source_dir/scripts/control_handler.sh" /usr/local/libexec/rk-v
 # Re-apply explicit client disables saved from the previous deployment before
 # parsing/restarting Squid. This is inside install.sh's rollback transaction.
 python3 -B /usr/local/libexec/rk-vpn-proxy-client-control sync
-install -d -m 0755 /usr/local/lib/rk-vpn-proxy/build
-install -m 0644 "$source_dir/serve-installer.py" "$source_dir/configuration.py" /usr/local/lib/rk-vpn-proxy/
+install -d -m 0755 /usr/local/lib/rk-vpn-proxy/build /usr/local/lib/rk-vpn-proxy/templates
+install -m 0644 "$source_dir/serve-installer.py" "$source_dir/configuration.py" \
+    "$source_dir/build-installer.py" /usr/local/lib/rk-vpn-proxy/
+install -m 0644 "$source_dir/templates/"* /usr/local/lib/rk-vpn-proxy/templates/
 install -m 0644 "$build_dir/client-install.sh" "$build_dir/client-install.ps1" /usr/local/lib/rk-vpn-proxy/build/
 for name in rk-vpn-proxy-firewall.service rk-vpn-proxy.service rk-vpn-proxy-health.service rk-vpn-proxy-health.timer rk-vpn-proxy-installer.service rk-vpn-proxy-stats.service; do
     install -m 0644 "$source_dir/systemd/$name" "/etc/systemd/system/$name"
