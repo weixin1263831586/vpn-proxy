@@ -16,6 +16,8 @@ NoNewPrivileges=yes
 ProtectSystem=strict
 ProtectHome=yes
 PrivateTmp=yes
+StateDirectory=rk-vpn-client-receipts
+StateDirectoryMode=0750
 
 [Install]
 WantedBy=multi-user.target

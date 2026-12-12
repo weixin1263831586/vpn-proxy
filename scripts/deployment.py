@@ -11,6 +11,9 @@ import subprocess
 import sys
 
 sys.path.insert(0, str(Path(__file__).resolve().parents[1]))
+_deployed_lib = Path("/usr/local/lib/rk-vpn-proxy")
+if _deployed_lib.is_dir():
+    sys.path.append(str(_deployed_lib))
 from configuration import load_config
 
 SERVICES = ["rk-vpn-proxy-installer.service", "rk-vpn-proxy-health.timer",
@@ -20,6 +23,9 @@ FILES = ["/etc/rk-vpn-proxy", "/usr/local/lib/rk-vpn-proxy",
          "/usr/local/libexec/rk-vpn-proxy-firewall", "/usr/local/libexec/rk-vpn-proxy-health",
          "/usr/local/libexec/rk-vpn-proxy-client-stats",
          "/usr/local/libexec/rk-vpn-proxy-client-control",
+         "/usr/local/libexec/rk-vpn-proxy-control-handler",
+         "/usr/local/libexec/rk-vpn-proxy-deployment",
+         "/etc/tmpfiles.d/rk-vpn-proxy.conf",
          "/etc/logrotate.d/rk-vpn-proxy"] + ["/etc/systemd/system/" + name for name in SERVICES]
 TAGS = {"rk-vpn-proxy", "rk-vpn-installer"}
 ROUTING_TABLE = os.environ.get("RK_VPN_ROUTING_TABLE", "240")

@@ -12,7 +12,14 @@ jobs:
           set -eu
           for script in *.sh scripts/*.sh tests/*.sh; do bash -n "$script"; done
       - name: Check Python syntax
-        run: python3 -m compileall -q build-installer.py configuration.py serve-installer.py scripts tests
+        run: python3 -m compileall -q build-installer.py configuration.py serve-installer.py scripts client tests
+      - uses: actions/setup-python@v5
+        with:
+          python-version: '3.12'
+      - name: Install signature verification test dependency
+        run: python3 -m pip install cryptography
+      - name: Verify isolated firewall configuration CLI remains independent
+        run: printf '%s\n' '{"nftables":[{"table":{"family":"inet","name":"rk_vpn_proxy"}}]}' | python3 -I configuration.py --firewall-snapshot
       - name: Run regression tests
         run: python3 -m unittest discover -s tests -v
       - name: Check policy-routing ownership and preference allocation
@@ -33,6 +40,8 @@ jobs:
         run: sudo bash tests/test-killswitch.sh --systemd
       - name: Verify host selectors and IPv6 policy ordering against the kernel
         run: sudo bash tests/test_policy_routing_kernel.sh
+      - name: Verify proxy traffic budgets with concurrent TCP clients
+        run: sudo bash tests/test-bandwidth-kernel.sh
   deployment-drill:
     runs-on: ubuntu-latest
     steps:
@@ -52,7 +61,29 @@ jobs:
           python-version: '3.12'
       - name: Generate Windows installer
         run: python build-installer.py
+      - name: Windows process ownership regression
+        run: python -m unittest discover -s tests -p test_windows_adapter.py -v
+      - name: Native WinINet proxy restoration
+        run: python -m unittest discover -s tests -p test_wininet_settings.py -v
       - name: Windows PowerShell 5.1 regression
         run: powershell -NoProfile -ExecutionPolicy Bypass -File tests/test-windows.ps1
       - name: PowerShell 7 regression
         run: pwsh -NoProfile -ExecutionPolicy Bypass -File tests/test-windows.ps1
+
+  mihomo-routing:
+    strategy:
+      matrix:
+        os: [ubuntu-latest, windows-latest]
+    runs-on: ${{ matrix.os }}
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-python@v5
+        with:
+          python-version: '3.12'
+      - name: Test shared signed policy protocol on each platform
+        run: |
+          python -m pip install cryptography
+          python -m unittest discover -s tests -p test_policy_protocol.py -v
+          python -m unittest discover -s tests -p test_mihomo_client.py -v
+      - name: Real pinned Mihomo routing integration
+        run: python tests/mihomo-routing-integration.py

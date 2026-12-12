@@ -62,4 +62,4 @@ IPv6 同样具有代理 UID 规则和不可达兜底；VPN 接口具备 IPv6 默
 
 状态保存在 `/var/lib/rk-vpn-proxy/status`，出口 IP 保存在同目录 `exit-ip`；状态和出口 IP 变化写入 journal。探测依赖外部服务，失败需结合日志判断，不直接等同于代理整体不可用。健康检查不负责 VPN 重连，也不发送外部告警。
 
-配置位于 `/etc/rk-vpn-proxy/`，下载程序与生成的客户端安装器位于 `/usr/local/lib/rk-vpn-proxy/`，日志位于 `/var/log/rk-vpn-proxy/`。Squid 禁用磁盘缓存，日志按部署配置每日轮转、保留 7 份。
+配置位于 `/etc/rk-vpn-proxy/`，签名策略及回执服务位于 `/usr/local/lib/rk-vpn-proxy/`；客户端安装模板仅在可信本地 checkout 构建，日志位于 `/var/log/rk-vpn-proxy/`。Squid 禁用磁盘缓存，日志按部署配置每日轮转、保留 7 份。

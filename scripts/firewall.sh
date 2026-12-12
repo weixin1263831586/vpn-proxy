@@ -46,7 +46,19 @@ if [[ -z "$proxy_uid" && "$mode" != --cleanup && "$mode" != --cleanup-routing &&
     exit 1
 fi
 
-current_rules() { nft --stateless --numeric list table inet rk_vpn_proxy; }
+current_rules() {
+    # Dynamic meter membership is runtime state, not policy drift.
+    if [[ -n ${BANDWIDTH_RULES:-} ]]; then
+        local config_module=/usr/local/lib/rk-vpn-proxy/configuration.py
+        local source_module
+        source_module="$(dirname -- "${BASH_SOURCE[0]}")/../configuration.py"
+        [[ ! -f "$source_module" ]] || config_module="$source_module"
+        nft --stateless --json --numeric list table inet rk_vpn_proxy |
+            python3 -I "$config_module" --firewall-snapshot
+    else
+        nft --stateless --numeric list table inet rk_vpn_proxy
+    fi
+}
 check_rules() {
     local actual expected
     expected=$(cat "$state_dir/expected.nft") || return 1
@@ -407,8 +419,15 @@ trap 'rm -f "$rules"' EXIT
 if nft list table inet rk_vpn_proxy >/dev/null 2>&1; then
     echo 'delete table inet rk_vpn_proxy' >> "$rules"
 fi
+vpn_upload_limit=""
+if [[ ${VPN_PROXY_UP_BPS:-0} -gt 0 ]]; then
+    burst=$(( VPN_PROXY_UP_BPS / 20 ))
+    (( burst >= 16384 )) || burst=16384
+    vpn_upload_limit="oifname \"$VPN_INTERFACE\" limit rate over $VPN_PROXY_UP_BPS bytes/second burst $burst bytes counter drop"
+fi
 cat >> "$rules" <<EOF
 table inet rk_vpn_proxy {
+    ${BANDWIDTH_RULES:-}
     chain output {
         type filter hook output priority 10; policy accept;
         meta skuid $proxy_uid jump proxy_egress
@@ -417,6 +436,7 @@ table inet rk_vpn_proxy {
         ct direction reply tcp sport { $PROXY_PORT, $HEALTH_PORT } counter accept comment "proxy responses to clients"
         oifname "lo" ip daddr 127.0.0.1 udp dport 1024-65535 counter accept comment "Squid helper IPC"
         oifname "lo" ip6 daddr ::1 udp dport 1024-65535 counter accept comment "Squid helper IPC IPv6"
+        $vpn_upload_limit
         oifname "$VPN_INTERFACE" counter accept comment "VPN egress including DNS"
         counter reject with icmpx type admin-prohibited comment "block VPN fallback"
     }
@@ -429,12 +449,24 @@ if [[ "$mode" == --watch ]]; then
     install -d -m 0755 "$state_dir"
     current_rules > "$state_dir/expected.nft"
     chmod 0644 "$state_dir/expected.nft"
-    cleanup_watch() { rm -f "$state_dir/enforced" "$state_dir/.enforced.tmp"; }
-    mark_enforced() {
-        date +%s > "$state_dir/.enforced.tmp"
-        mv -f "$state_dir/.enforced.tmp" "$state_dir/enforced"
+    clear_enforced() { rm -f "$state_dir/enforced" "$state_dir/bandwidth-enforced"; }
+    cleanup_watch() {
+        clear_enforced
+        rm -f "$state_dir/.enforced.tmp" "$state_dir/.bandwidth-enforced.tmp"
     }
-    clear_enforced() { rm -f "$state_dir/enforced"; }
+    mark_enforced() {
+        local now
+        now=$(date +%s)
+        printf '%s\n' "$now" > "$state_dir/.enforced.tmp"
+        mv -f "$state_dir/.enforced.tmp" "$state_dir/enforced"
+        if [[ -n ${BANDWIDTH_RULES:-} && ${BANDWIDTH_REVISION:-} =~ ^[a-f0-9]{64}$ ]]; then
+            printf '%s %s\n' "$now" "$BANDWIDTH_REVISION" > "$state_dir/.bandwidth-enforced.tmp"
+            chmod 0644 "$state_dir/.bandwidth-enforced.tmp"
+            mv -f "$state_dir/.bandwidth-enforced.tmp" "$state_dir/bandwidth-enforced"
+        else
+            rm -f "$state_dir/bandwidth-enforced"
+        fi
+    }
     trap 'cleanup_watch; rm -f "$rules"' EXIT
     trap 'exit 0' TERM INT
     mark_enforced

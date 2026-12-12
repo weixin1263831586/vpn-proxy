@@ -38,11 +38,6 @@ foreach ($name in @('ProxyEnable', 'ProxyServer', 'ProxyOverride', 'AutoConfigUR
 }
 $originalLocalAppData = $env:LOCALAPPDATA
 $scratch = Join-Path ([IO.Path]::GetTempPath()) ('vpn-proxy-windows-test-' + [Guid]::NewGuid().ToString('N'))
-$global:RKTestCurlExit = 0
-function global:curl.exe {
-    if ($args -contains '--write-out') { '200 200 0' } else { 'HTTP/2 200' }
-    $global:LASTEXITCODE = $global:RKTestCurlExit
-}
 try {
     $env:LOCALAPPDATA = $scratch
     [Environment]::SetEnvironmentVariable('http_proxy', 'http://previous.invalid:8000', 'User')
@@ -53,20 +48,30 @@ try {
     [void](New-ItemProperty -Path $registryPath -Name ProxyEnable -Value 0 -PropertyType DWord -Force)
     [void](New-ItemProperty -Path $registryPath -Name AutoConfigURL -Value 'http://previous.invalid/proxy.pac' -PropertyType String -Force)
 
-    & $installer -ProxyUrl 'http://proxy.example:7897' -NoProxy 'new.internal'
-    Assert-RKTest ($env:http_proxy -eq 'http://proxy.example:7897') 'Process proxy not installed'
-    Assert-RKTest ([Environment]::GetEnvironmentVariable('https_proxy', 'User') -eq 'http://proxy.example:7897') 'User proxy not persisted'
-    Assert-RKTest ([string]::IsNullOrEmpty($env:all_proxy)) 'Old SOCKS proxy not cleared'
-    Assert-RKTest ($env:no_proxy -match 'existing.internal' -and $env:no_proxy -match 'new.internal') 'Bypass entries not preserved'
-    Assert-RKTest ((Get-ItemProperty $registryPath).ProxyEnable -eq 0) 'Terminal-only install changed Windows proxy'
-
-    & $installer -ProxyUrl 'http://proxy.example:7897' -SystemProxy
-    & $installer -ProxyUrl 'http://alternate.example:8765' -SystemProxy
-    Assert-RKTest ((Get-ItemProperty $registryPath).ProxyServer -eq 'alternate.example:8765') 'Windows proxy not updated'
-    Assert-RKTest ((Get-ItemProperty $registryPath).ProxyEnable -eq 1) 'Windows proxy not enabled'
     $backup = Join-Path $scratch 'rk-vpn-proxy/backup.json'
-    $state = Get-Content $backup -Raw | ConvertFrom-Json
-    Assert-RKTest ($state.Environment.http_proxy.User -eq 'http://previous.invalid:8000') 'Repeated install replaced original backup'
+    [void][IO.Directory]::CreateDirectory((Split-Path $backup -Parent))
+    $historicalEnv = @{}
+    foreach ($name in $names) {
+        $historicalEnv[$name] = @{ User = [Environment]::GetEnvironmentVariable($name, 'User'); Process = [Environment]::GetEnvironmentVariable($name, 'Process') }
+    }
+    $historicalRegistry = @{}
+    $key = Get-Item $registryPath
+    foreach ($name in @('ProxyEnable', 'ProxyServer', 'ProxyOverride', 'AutoConfigURL')) {
+        $present = $key.GetValueNames() -contains $name
+        $historicalRegistry[$name] = @{ Present = $present; Kind = if ($present) { $key.GetValueKind($name).ToString() } else { $null }; Value = if ($present) { $key.GetValue($name) } else { $null } }
+    }
+    $state = @{ Version = 1; Environment = $historicalEnv; InternetSettings = $historicalRegistry; SystemProxyChanged = $true; WinHttpProxyChanged = $true; WinHttpProxyBefore = 'legacy saved state' }
+    $state | ConvertTo-Json -Depth 8 | Set-Content $backup -Encoding UTF8
+    $failed = $false
+    try { & $installer -Uninstall } catch { $failed = $true }
+    Assert-RKTest $failed 'Unsafe WinHTTP restore was not refused'
+    Assert-RKTest (Test-Path $backup) 'Backup removed before machine recovery'
+    $state.WinHttpProxyChanged = $false
+    $state | ConvertTo-Json -Depth 8 | Set-Content $backup -Encoding UTF8
+    [Environment]::SetEnvironmentVariable('http_proxy', 'http://legacy.invalid:7897', 'User')
+    $env:http_proxy = 'http://legacy.invalid:7897'
+    [void](New-ItemProperty -Path $registryPath -Name ProxyEnable -Value 1 -PropertyType DWord -Force)
+    Remove-ItemProperty -Path $registryPath -Name AutoConfigURL -ErrorAction SilentlyContinue
 
     & $installer -Uninstall
     Assert-RKTest ($env:http_proxy -eq 'http://process.invalid:8001') 'Process environment not restored'
@@ -75,13 +80,12 @@ try {
     Assert-RKTest ((Get-ItemProperty $registryPath).AutoConfigURL -eq 'http://previous.invalid/proxy.pac') 'PAC not restored'
     Assert-RKTest (-not (Test-Path $backup)) 'Active backup not archived after uninstall'
 
-    $global:RKTestCurlExit = 28
     $failed = $false
-    try { & $installer -ProxyUrl 'http://unreachable.example:7897' } catch { $failed = $true }
-    Assert-RKTest $failed 'Failed probe incorrectly succeeded'
-    Assert-RKTest ($env:http_proxy -eq 'http://process.invalid:8001') 'Failed probe changed process proxy'
-    Assert-RKTest (-not (Test-Path $backup)) 'Failed probe wrote persistent state'
-    Write-Host 'PASS: Windows persistence, optional system proxy, repeated installation, restore and failed probe'
+    try { & $installer -ManagedRuntime (Join-Path $scratch 'missing.py') -TrustedPublicKey (Join-Path $scratch 'missing.pem') } catch { $failed = $true }
+    Assert-RKTest $failed 'Missing trusted runtime incorrectly succeeded'
+    Assert-RKTest ($env:http_proxy -eq 'http://process.invalid:8001') 'Failed installation changed process proxy'
+    Assert-RKTest (-not (Test-Path $backup)) 'Failed installation wrote persistent state'
+    Write-Host 'PASS: historical user/PAC restoration, WinHTTP recovery guard and trusted bootstrap guard'
 } finally {
     foreach ($name in $names) {
         [Environment]::SetEnvironmentVariable($name, $originalEnvironment[$name].User, 'User')
@@ -94,7 +98,6 @@ try {
         } else { Remove-ItemProperty -Path $registryPath -Name $name -ErrorAction SilentlyContinue }
     }
     $env:LOCALAPPDATA = $originalLocalAppData
-    Remove-Item Function:\curl.exe
     if ('RKVPN.Native' -as [type]) {
         [void][RKVPN.Native]::InternetSetOption([IntPtr]::Zero, 39, [IntPtr]::Zero, 0)
         [void][RKVPN.Native]::InternetSetOption([IntPtr]::Zero, 37, [IntPtr]::Zero, 0)

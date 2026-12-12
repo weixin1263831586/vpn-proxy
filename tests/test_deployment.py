@@ -247,7 +247,8 @@ class HealthState(unittest.TestCase):
             curl = root / "bin/curl"
             curl.write_text('#!/bin/bash\ntouch "$RK_VPN_STATE_DIR/probed"\n'
                             'if [[ ${TEST_LOSE_FIREWALL:-0} == 1 ]]; then rm -f "$RK_VPN_FIREWALL_STATE/enforced"; fi\n'
-                            'echo 203.0.113.9\n')
+                            'if [[ ${TEST_BAD_PROBE:-0} == 1 ]]; then echo 203.0.113.9; exit 0; fi\n'
+                            'printf "203.0.113.9\\n0.250000\\n"\n')
             ip.chmod(0o755)
             curl.chmod(0o755)
             runtime = root / "runtime.env"
@@ -257,7 +258,8 @@ class HealthState(unittest.TestCase):
                     ("stale", 10, {}, (1, 0, 0)),
                     ("up", 0, {}, (1, 1, 1)),
                     ("vpn-down", 0, {"TEST_VPN_DOWN": "1"}, (0, 0, 1)),
-                    ("lost-during-probe", 0, {"TEST_LOSE_FIREWALL": "1"}, (1, 1, 0))):
+                    ("lost-during-probe", 0, {"TEST_LOSE_FIREWALL": "1"}, (1, 1, 0)),
+                    ("invalid-timing", 0, {"TEST_BAD_PROBE": "1"}, (1, 0, 1))):
                 with self.subTest(label=label):
                     state = root / label
                     state.mkdir()
@@ -277,7 +279,11 @@ class HealthState(unittest.TestCase):
                     for key, value in (("VPN_UP", vpn), ("PROXY_REACHABLE", proxy),
                                        ("FIREWALL_ENFORCED", enforced)):
                         self.assertIn(f"{key}={value}", status)
-                    self.assertEqual((state / "probed").exists(), bool(proxy))
+                    self.assertEqual((state / "probed").exists(), bool(proxy) or label == "invalid-timing")
+                    stamp, success, duration = (state / "probe-metrics").read_text().split()
+                    self.assertLessEqual(abs(int(stamp) - int(time.time())), 3)
+                    self.assertEqual(success, "1" if expected == (1, 1, 1) else "0")
+                    self.assertEqual(float(duration), 0.25 if proxy else 0.0)
 
 
 if __name__ == "__main__":

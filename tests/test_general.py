@@ -38,9 +38,9 @@ class GeneralDeploymentTests(unittest.TestCase):
         outputs = BUILDER.render(config)
         self.assertIn("http_port 192.168.50.1:8765", outputs["squid.conf"])
         self.assertIn("acl allowed_clients src 192.168.50.0/24", outputs["squid.conf"])
-        self.assertIn("http://vpn.example.test:8765", outputs["client-install.sh"])
-        self.assertIn("http://vpn.example.test:8765", outputs["client-install.ps1"])
-        self.assertIn("198.18.0.0/15", outputs["client-install.sh"])
+        self.assertIn("http://vpn.example.test:8090/policy.json", outputs["client-install.sh"])
+        self.assertIn("http://vpn.example.test:8090/policy.json", outputs["client-install.ps1"])
+        self.assertNotIn("http://vpn.example.test:8765", outputs["client-install.sh"])
         self.assertIn("VPN_INTERFACE=tun8", outputs["runtime.env"])
         self.assertIn("INSTALLER_ENABLED=0", outputs["runtime.env"])
         self.assertIn("ALLOWED_CLIENTS=192.168.50.0/24", outputs["runtime.env"])
@@ -49,13 +49,15 @@ class GeneralDeploymentTests(unittest.TestCase):
             self.assertNotIn("172.16.14.233", content)
             self.assertNotIn("@@", content)
 
-    def test_windows_literals_escape_single_quotes(self):
+    def test_installer_does_not_embed_legacy_proxy_settings(self):
         config = load_config()
         config["test_url"] = "https://example.test/it's-here"
         config["no_proxy"] = ["one'entry.internal"]
-        output = BUILDER.render(config)["client-install.ps1"]
-        self.assertIn("'https://example.test/it''s-here'", output)
-        self.assertIn("'one''entry.internal'", output)
+        for name in ("client-install.sh", "client-install.ps1"):
+            output = BUILDER.render(config)[name]
+            self.assertNotIn("it's-here", output)
+            self.assertNotIn("one'entry.internal", output)
+            self.assertIn("service-install", output)
 
     def test_invalid_config_fails_before_rendering(self):
         for updates in ({"proxy_port": 70000}, {"allowed_clients": ["invalid"]},
@@ -134,62 +136,50 @@ class GeneralDeploymentTests(unittest.TestCase):
             self.assertFalse(loaded["installer_enabled"])
             self.assertIn("INSTALLER_ENABLED=0", BUILDER.render(loaded)["runtime.env"])
 
-    def test_installer_arbitrary_user_home_override_and_idempotency(self):
+    def test_installer_delegates_without_shell_side_effects(self):
         with tempfile.TemporaryDirectory() as directory:
             root = Path(directory)
             (root / "bin").mkdir()
-            curl = root / "bin/curl"
-            curl.write_text('#!/bin/bash\ncase " $* " in *" --write-out "*) printf "200 200 0";; *) printf "HTTP/2 200\\n";; esac\n')
-            curl.chmod(0o755)
+            stub = root / "bin/python3"
+            stub.write_text('#!/bin/bash\nprintf "%s\\n" "$@" > "$HOME/args"\nexit "${INSTALL_RESULT:-0}"\n')
+            stub.chmod(0o755)
+            (root / "client").mkdir()
+            (root / "client/mihomo-client.py").touch()
+            (root / "trusted-public.pem").touch()
             installer = root / "install.sh"
             installer.write_text(BUILDER.render(load_config())["client-install.sh"])
-            for username in ("alice", "bob"):
-                home = root / username
-                home.mkdir()
-                (home / ".bash_profile").write_text("# existing login settings\n")
-                env = dict(os.environ, HOME=str(home), PATH=f"{root / 'bin'}:{os.environ['PATH']}",
-                           no_proxy="existing.internal", RK_VPN_NO_PROXY="new.internal")
-                result = subprocess.run(
-                    ["bash", "-c", 'source "$1" "$2" && source "$1" "$2" && '
-                     'test "$http_proxy" = "$2" && test "$https_proxy" = "$2" && '
-                     'test "$no_proxy" = "existing.internal,localhost,127.0.0.1,::1,other.example,new.internal"',
-                     "test", str(installer), "http://other.example:8765"],
-                    env=env, text=True, capture_output=True)
-                self.assertEqual(result.returncode, 0, result.stdout + result.stderr)
-                for filename in (".bashrc", ".profile", ".bash_profile"):
-                    self.assertEqual((home / filename).read_text().count("# rk-vpn-proxy environment"), 1)
-                self.assertEqual(len(list((home / ".config/rk-vpn-proxy/backups").iterdir())), 2)
-                client_dir = home / ".config/rk-vpn-proxy"
-                self.assertEqual(client_dir.stat().st_mode & 0o777, 0o700)
-                self.assertEqual((client_dir / "env.sh").stat().st_mode & 0o777, 0o600)
-                # A POSIX login shell must not evaluate the Bash environment body.
-                posix = subprocess.run(["dash", "-c", '. "$HOME/.profile"'],
-                                       env=env, capture_output=True, text=True)
-                self.assertEqual(posix.returncode, 0, posix.stderr)
-                self.assertEqual(posix.stderr, "")
-
-    def test_installer_rejects_failed_tls_before_changing_settings(self):
-        with tempfile.TemporaryDirectory() as directory:
-            root = Path(directory)
-            (root / "bin").mkdir()
-            home = root / "home"
-            home.mkdir()
-            startup = home / ".bashrc"
-            startup.write_text("# original settings\n")
-            curl = root / "bin/curl"
-            # curl may exit successfully with insecure verification enabled
-            # in the user's curlrc; the certificate result must still be checked.
-            curl.write_text('#!/bin/bash\nprintf "200 200 60"\n')
-            curl.chmod(0o755)
-            installer = root / "install.sh"
-            installer.write_text(BUILDER.render(load_config())["client-install.sh"])
-            env = dict(os.environ, HOME=str(home), PATH=f"{root / 'bin'}:{os.environ['PATH']}")
-            result = subprocess.run(["bash", str(installer)], env=env, capture_output=True, text=True)
+            rc = root / ".bashrc"
+            rc.write_text("# existing\n")
+            env = dict(os.environ, HOME=str(root), PATH=f"{root / 'bin'}:{os.environ['PATH']}")
+            result = subprocess.run(["bash", str(installer)], cwd=root, env=env, capture_output=True)
+            self.assertEqual(result.returncode, 0, result.stderr)
+            args = (root / "args").read_text().splitlines()
+            self.assertEqual(args[:3], ["client/mihomo-client.py", "service-install", "--profile-url"])
+            self.assertTrue(args[3].endswith("/policy.json"))
+            self.assertEqual(args[4:], ["--public-key", "trusted-public.pem", "--configure-proxy"])
+            result = subprocess.run(["bash", str(installer)], cwd=root, env=dict(env, INSTALL_RESULT="7"))
+            self.assertEqual(result.returncode, 7)
+            self.assertEqual(rc.read_text(), "# existing\n")
+            self.assertFalse((root / ".config/rk-vpn-proxy").exists())
+            (root / "trusted-public.pem").unlink()
+            (root / "args").unlink()
+            result = subprocess.run(["bash", str(installer)], cwd=root, env=env, capture_output=True)
             self.assertNotEqual(result.returncode, 0)
-            self.assertIn("HTTPS proxy check failed", result.stderr)
-            self.assertEqual(startup.read_text(), "# original settings\n")
-            self.assertFalse((home / ".config/rk-vpn-proxy").exists())
+            self.assertFalse((root / "args").exists())
 
 
 if __name__ == "__main__":
     unittest.main()
+
+
+class ControllerArtifactTests(unittest.TestCase):
+    def test_controller_renderer_does_not_read_client_templates(self):
+        from unittest.mock import patch
+        real = Path.read_text
+        def read(path, *args, **kwargs):
+            if path.name.startswith('client-install.'):
+                raise AssertionError('Controller must not load local client wrappers')
+            return real(path, *args, **kwargs)
+        with patch.object(Path, 'read_text', read):
+            outputs = BUILDER.render_controller(load_config())
+        self.assertEqual(set(outputs), {'squid.conf', 'runtime.env'})

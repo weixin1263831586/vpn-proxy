@@ -12,8 +12,7 @@
 | --- | --- |
 | HTTP 代理 | `http://172.16.14.233:7897` |
 | 本机健康检查代理 | `http://127.0.0.1:17897`，仅回环监听 |
-| Linux 安装器 | `http://172.16.14.233:8089/install.sh` |
-| Windows 安装器 | `http://172.16.14.233:8089/install.ps1` |
+| 签名策略 | `http://172.16.14.233:8089/policy.json` |
 | VPN 接口 | `ppp0` |
 | 客户端白名单 | `10.10.10.206/32`、`172.16.14.66/32` |
 
@@ -111,36 +110,17 @@ curl.exe --noproxy "localhost,127.0.0.1" --proxy $env:http_proxy --connect-timeo
 
 终端变量只影响当前终端及其启动的程序。测试代理时不要用 `--noproxy "*"`，它会绕过代理。
 
-### 持久安装
+### 持久安装（默认智能分流）
 
-推荐通过核对主机密钥后的 SSH 获取安装器，步骤见[客户端配置](docs/operations.md#配置客户端)。信任内网 HTTP 下载链路时，也可使用以下方式（需开放并能访问 `8089` 端口）。
-
-Linux：在客户端 Bash 中以实际使用代理的用户执行，下载成功后加载安装器：
+通过已认证的 Git/SSH 渠道取得完整客户端源码、核对发布版本及根公钥 PEM，安装 Python 和 cryptography。在可信 checkout 根目录保存独立核验的 `trusted-public.pem`，执行：
 
 ```bash
-tmp=$(mktemp)
-if curl --noproxy '*' -fsSL http://172.16.14.233:8089/install.sh -o "$tmp"; then
-    source "$tmp"
-    result=$?
-else
-    echo '下载安装脚本失败' >&2
-    result=1
-fi
-rm -f -- "$tmp"
-test "$result" -eq 0
+python3 client/mihomo-client.py service-install --profile-url http://172.16.14.233:8089/policy.json --public-key trusted-public.pem --configure-proxy
 ```
 
-Windows：在 PowerShell 中执行（CMD 用户先输入 `powershell -NoProfile`）：
+Windows 使用 `python.exe`。首次安装必须确认 Controller 已发布签名策略。不能通过明文 HTTP 获取并执行代码，也不能从该渠道取得初始根公钥。
 
-```powershell
-$proxyScript = curl.exe --noproxy "*" -fsSL http://172.16.14.233:8089/install.ps1
-if ($LASTEXITCODE -ne 0) { throw "Installer download failed" }; & ([scriptblock]::Create(($proxyScript -join "`n"))) -SystemProxy
-```
-
-Bash 安装器配置当前终端和后续 Bash；Windows 安装器配置当前进程和用户环境，`-SystemProxy` 额外设置 Windows 用户代理，`-WinHttpProxy`（需管理员 PowerShell）额外设置计算机级 WinHTTP 代理，让证书吊销检查也能出网。两者先验证代理连通性再写入配置，并保留恢复备份；安装后自动测试。已运行的其他终端或应用可能需要重开。
-
-`no_proxy` 保留已有条目并合并配置中的内网地址。绕过按 URL 中的主机名匹配，不看解析出的 IP，因此通过域名访问的内网服务（如 `codeindex.rock-chips.com`）需把域名本身加入 `no_proxy`；旧版 curl 可能不支持 CIDR 绕过，应显式添加实际内网 IP/域名。备份恢复、SSH 安装和参数覆盖见[操作说明](docs/operations.md)。
-
+旧代理迁移见[操作说明](docs/operations.md#配置客户端)。
 
 运行 `bash check-client.sh` 时会在代理服务器本机自动选择回环健康监听端口，避免把本机访问错误地当成外部白名单客户端；在其他电脑上仍使用对外代理端口。可显式传入代理 URL 覆盖自动选择。网络传输错误默认重试一次（可用 `RK_VPN_CHECK_RETRIES=1` 关闭重试），目标站点的有效 HTTP 400/403 不等于代理转发失败。
 
@@ -151,7 +131,7 @@ Bash 安装器配置当前终端和后续 Bash；Windows 安装器配置当前�
 - VPN 掉线时阻断代理流量；接口和路由恢复后新请求可恢复，已断开的下载需重试。保护依赖实际路由和规则状态，隔离测试的零泄漏结果仅覆盖指定故障与测试流量。
 - 访问控制基于来源 IP，没有账号密码认证。目标仅允许 80/443，CONNECT 仅允许 443，并拒绝配置列出的私网、回环和链路本地等地址。
 - 当前服务端按 IPv4 监听和部署；IPv6 策略路由用于出站保护，不代表提供完整 IPv6 客户端支持。
-- 项目不提供全系统隧道、UDP 转发、VPN 自动重连或多节点切换。HTTP 安装下载无传输完整性保护，应仅在可信链路使用。
+- 项目不提供全系统隧道、UDP 转发、VPN 自动重连或多节点切换。HTTP 策略传输必须由客户端验证签名；旧可执行安装脚本 HTTP 入口已退役。
 
 路由表、规则优先级、健康状态及故障边界见[架构说明](docs/architecture.md)；部署恢复和日常维护见[操作说明](docs/operations.md#运行维护)。
 
@@ -167,3 +147,9 @@ sudo bash tests/test-killswitch.sh --systemd
 内核路由测试需要用户命名空间权限，也可加 sudo 执行；systemd 集成测试在隔离网络中验证真实 Squid 转发、VPN 掉线/恢复及保护规则故障。CI 另有 Windows PowerShell 5.1/7 测试和一次性环境部署演练，详见[验证说明](docs/operations.md#验证)。
 
 核心源码：配置校验 [configuration.py](configuration.py)、生成器 [build-installer.py](build-installer.py)、客户端与 Squid 模板 [templates/](templates/)、防火墙与部署恢复 [scripts/](scripts/)、服务单元 [systemd/](systemd/)。`build/` 是生成目录；运行 `python3 build-installer.py` 可重建，正式服务使用系统目录中的副本。
+
+## 本地 Mihomo 分流
+
+应用通过本地 HTTP 代理 127.0.0.1:17890，国内和内网直连，指定网络按签名策略访问 Controller。smart、specified、global、direct 四种模式由 Controller 发布。未知网络默认直连是显式策略，而非代理故障回退。内核固定摘要校验，Geo 数据按签名清单成组发布。手工准备也必须使用签名策略及可信公钥；不再支持摘要模式或无签名回滚。回退策略必须由 Controller 发布新版本。
+
+`service-stop` / `service-uninstall` 恢复受管用户代理；`status` 显示已准备版本及历史监听观测，不能作为实际规则生效证明。

@@ -12,7 +12,7 @@ build_dir=$(mktemp -d)
 trap 'rm -rf -- "$build_dir"' EXIT
 cp -- "$config_path" "$build_dir/config.json"
 config_path="$build_dir/config.json"
-python3 -B "$source_dir/build-installer.py" --config "$config_path" --output-dir "$build_dir"
+python3 -B "$source_dir/build-installer.py" --config "$config_path" --output-dir "$build_dir" --controller-only
 source "$build_dir/runtime.env"
 # Refuse routing resources another service owns before creating accounts or
 # changing package/service state; re-checked during --validate after setup.
@@ -70,6 +70,7 @@ fi
 missing=()
 command -v squid >/dev/null 2>&1 || missing+=(squid)
 command -v nft >/dev/null 2>&1 || missing+=(nftables)
+python3 -c "import cryptography" >/dev/null 2>&1 || missing+=(python3-cryptography)
 if (("${#missing[@]}" > 0)); then
     # Prevent the distribution's default wildcard listener during package installation.
     if [[ " ${missing[*]} " == *" squid "* ]]; then
@@ -98,18 +99,24 @@ install -m 0755 "$source_dir/scripts/client_control.py" /usr/local/libexec/rk-vp
 # deployed artifacts, so it needs the same renderer and ufw synchronization used
 # by this installer. Deploying the shared modules keeps one rendering source.
 install -m 0755 "$source_dir/scripts/deployment.py" /usr/local/libexec/rk-vpn-proxy-deployment
-# Fixed-action start/stop handler for a consumer's socket-activated control API
-# (for example the GMS Controller). Shipping it here keeps the command order in
-# one place instead of duplicating it in every consumer installer.
-install -m 0755 "$source_dir/scripts/control_handler.sh" /usr/local/libexec/rk-vpn-proxy-control-handler
+# Versioned local service/client control protocol, shared by consumers.
+install -o root -g root -m 0755 "$source_dir/scripts/control_handler.py" /usr/local/libexec/rk-vpn-proxy-control-handler
+install -D -o root -g root -m 0644 "$source_dir/systemd/rk-vpn-proxy.conf" /etc/tmpfiles.d/rk-vpn-proxy.conf
+systemd-tmpfiles --create /etc/tmpfiles.d/rk-vpn-proxy.conf
 # Re-apply explicit client disables saved from the previous deployment before
 # parsing/restarting Squid. This is inside install.sh's rollback transaction.
 python3 -B /usr/local/libexec/rk-vpn-proxy-client-control sync
-install -d -m 0755 /usr/local/lib/rk-vpn-proxy/build /usr/local/lib/rk-vpn-proxy/templates
+install -d -m 0755 /usr/local/lib/rk-vpn-proxy/templates
 install -m 0644 "$source_dir/serve-installer.py" "$source_dir/configuration.py" \
-    "$source_dir/build-installer.py" /usr/local/lib/rk-vpn-proxy/
-install -m 0644 "$source_dir/templates/"* /usr/local/lib/rk-vpn-proxy/templates/
-install -m 0644 "$build_dir/client-install.sh" "$build_dir/client-install.ps1" /usr/local/lib/rk-vpn-proxy/build/
+    "$source_dir/build-installer.py" "$source_dir/receipt_store.py" /usr/local/lib/rk-vpn-proxy/
+install -d -m 0755 /usr/local/lib/rk-vpn-proxy/client
+install -m 0644 "$source_dir/client/policy_protocol.py" "$source_dir/client/__init__.py" /usr/local/lib/rk-vpn-proxy/client/
+install -m 0644 "$source_dir/templates/squid.conf.in" /usr/local/lib/rk-vpn-proxy/templates/
+# The deployment snapshot covers this directory; retire only known obsolete artifacts.
+rm -f -- /usr/local/lib/rk-vpn-proxy/build/client-install.sh \
+    /usr/local/lib/rk-vpn-proxy/build/client-install.ps1 \
+    /usr/local/lib/rk-vpn-proxy/templates/client-install.sh.in \
+    /usr/local/lib/rk-vpn-proxy/templates/client-install.ps1.in
 for name in rk-vpn-proxy-firewall.service rk-vpn-proxy.service rk-vpn-proxy-health.service rk-vpn-proxy-health.timer rk-vpn-proxy-installer.service rk-vpn-proxy-stats.service; do
     install -m 0644 "$source_dir/systemd/$name" "/etc/systemd/system/$name"
 done
@@ -162,21 +169,40 @@ if [[ "$INSTALLER_ENABLED" == 1 ]]; then
     systemctl restart rk-vpn-proxy-installer.service
     installer_host=$PROXY_BIND_ADDRESS
     [[ "$installer_host" != 0.0.0.0 ]] || installer_host=127.0.0.1
+    # Verify the actual policy publication contract, not executable HTTP content.
+    # A controller without a provisioned signing key must explicitly return 404.
+    (cd "$source_dir" && python3 -B -c '
+import sys
+from configuration import load_config, signed_policy_bundle
+from client.policy_protocol import canonical
+bundle = signed_policy_bundle(load_config(sys.argv[1]))
+if bundle is not None:
+    sys.stdout.buffer.write(canonical(bundle))
+' /etc/rk-vpn-proxy/config.json) > "$build_dir/policy-expected"
+    expected_status=404
+    [[ ! -s "$build_dir/policy-expected" ]] || expected_status=200
     download_ready=0
     for attempt in {1..5}; do
-        # Use a loopback source so restrictive client ACLs need no host-IP exception.
-        if curl --silent --fail --noproxy '*' --interface 127.0.0.1 --max-time 3 \
-            "http://$installer_host:$INSTALLER_PORT/install.sh" -o "$build_dir/download-check" &&
-            cmp -s "$build_dir/download-check" "$build_dir/client-install.sh"; then
+        status=$(curl --silent --noproxy '*' --interface 127.0.0.1 --max-time 3 \
+            --write-out '%{http_code}' \
+            "http://$installer_host:$INSTALLER_PORT/policy.json" -o "$build_dir/download-check") || status=000
+        legacy_sh=$(curl --silent --noproxy '*' --interface 127.0.0.1 --max-time 3 \
+            --write-out '%{http_code}' "http://$installer_host:$INSTALLER_PORT/install.sh" -o /dev/null) || legacy_sh=000
+        legacy_ps=$(curl --silent --noproxy '*' --interface 127.0.0.1 --max-time 3 \
+            --write-out '%{http_code}' "http://$installer_host:$INSTALLER_PORT/install.ps1" -o /dev/null) || legacy_ps=000
+        legacy_profile=$(curl --silent --noproxy '*' --interface 127.0.0.1 --max-time 3 \
+            --write-out '%{http_code}' "http://$installer_host:$INSTALLER_PORT/mihomo.json" -o /dev/null) || legacy_profile=000
+        if [[ "$status" == "$expected_status" && "$legacy_sh" == 410 && "$legacy_ps" == 410 && "$legacy_profile" == 410 ]] &&
+            { [[ "$expected_status" == 404 ]] || cmp -s "$build_dir/download-check" "$build_dir/policy-expected"; }; then
             download_ready=1
             break
         fi
         sleep 1
     done
-    [[ $download_ready == 1 ]] || { echo 'Installer failed the download readiness check.' >&2; false; }
+    [[ $download_ready == 1 ]] || { echo 'Policy service failed signed publication and retired installer readiness checks.' >&2; false; }
 else
     systemctl stop rk-vpn-proxy-installer.service 2>/dev/null || true
-    echo 'HTTP installer entry point disabled (installer_enabled=false).'
+    echo 'HTTP policy service disabled (installer_enabled=false).'
 fi
 if [[ "$STATS_PORT" == 0 ]]; then
     systemctl stop rk-vpn-proxy-stats.service 2>/dev/null || true

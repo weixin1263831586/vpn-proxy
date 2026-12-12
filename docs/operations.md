@@ -14,11 +14,11 @@
 | `advertise_host` | 客户端连接的代理 IPv4 地址或 DNS 名称 |
 | `proxy_port` | HTTP 代理端口 |
 | `health_port` | 回环健康检查端口 |
-| `installer_port` | 安装脚本下载端口 |
+| `installer_port` | 签名策略服务端口 |
 | `vpn_interface` | 允许代理使用的 VPN 出站接口 |
 | `allowed_clients` | 允许访问代理及下载服务的来源 CIDR 列表 |
 | `allow_public_clients` | 可选，默认 false；公网来源需显式开启，仍拒绝 /0 |
-| `installer_enabled` | 可选，默认 false；是否启用 HTTP 安装脚本下载入口 |
+| `installer_enabled` | 可选，默认 false；是否启用 HTTP 签名策略及回执入口 |
 | `dns_nameservers` | Squid 使用的 IPv4 DNS 服务器 |
 | `test_url` | 客户端安装时验证的 HTTPS 地址 |
 | `no_proxy` | 合并进客户端 `no_proxy` 的默认条目 |
@@ -31,7 +31,7 @@
 "allowed_clients": ["10.10.10.0/24", "172.16.14.0/24"]
 ```
 
-代理与安装脚本下载服务目前共用这一份来源白名单；需要更细的区分时应单独评估。HTTP 下载入口默认关闭（`installer_enabled` 默认 false），需要一键安装的部署应显式设置为 true；关闭时安装器会停用并禁用下载服务，UFW 也不再放行下载端口。
+代理与签名策略服务目前共用这一份来源白名单；需要更细的区分时应单独评估。HTTP 下载入口默认关闭（`installer_enabled` 默认 false），需要签名策略同步及回执的部署应显式设置为 true；关闭时安装器会停用并禁用下载服务，UFW 也不再放行下载端口。
 
 下载服务在每次请求时重新检查启用开关和来源白名单；关闭开关后即使进程尚未停止，也会拒绝下载。服务最多同时处理 32 个连接，超额连接直接关闭；单次套接字读写的空闲超时为 10 秒。
 
@@ -60,131 +60,21 @@ sudo bash install.sh
 
 ## 配置客户端
 
-### Linux / Bash
-
-在需要代理的机器上，用实际使用的用户打开 Bash，执行：
+通过已认证的 Git/SSH 渠道取得完整客户端源码、核对发布版本及根公钥 PEM，安装 Python 和 cryptography。在可信 checkout 根目录保存独立核验的 `trusted-public.pem`，执行：
 
 ```bash
-tmp=$(mktemp)
-if curl --noproxy '*' -fsSL http://172.16.14.233:8089/install.sh -o "$tmp"; then
-    source "$tmp"
-    result=$?
-else
-    echo '下载安装脚本失败' >&2
-    result=1
-fi
-rm -f -- "$tmp"
-test "$result" -eq 0
+python3 client/mihomo-client.py service-install --profile-url http://172.16.14.233:8089/policy.json --public-key trusted-public.pem --configure-proxy
 ```
 
-先下载到临时文件并确认成功，再加载执行。下载失败时整段命令返回非零，不会把下载子进程的退出码误判为安装成功，也便于保留错误信息和记录安装日志。该命令中的主机和端口应与实际下载服务一致。安装器先验证代理的 CONNECT 隧道和目标 HTTPS 响应，成功后备份该用户配置，写入环境文件并加载，最后执行 Google HEAD 测试。连接超时为 20 秒，单次请求最长 45 秒，临时错误最多重试 2 次。
+Windows 使用 `python.exe`。首次安装必须确认 Controller 已发布签名策略。不能通过明文 HTTP 获取并执行代码，也不能从该渠道取得初始根公钥。
 
-需要覆盖代理地址时，把上面代码块中的 `source` 行改为传入第一个参数：
+生成的 Bash/PowerShell 包装器默认调用同一公共入口；缺少可信本地运行时或公钥直接失败。不再提供旧版持久直连代理安装行为。
 
-```bash
-source "$tmp" http://proxy.example.internal:7897
-```
+Linux 会在新本地监听就绪后识别并移除旧安装器写入的完整固定 Bash 启动块，归档原 env.sh，保留其它启动文件内容及原备份；修改过的块需人工核对。已打开的终端需要重开。
 
-也支持 `RK_VPN_PROXY_URL`、`RK_VPN_TEST_URL`、`RK_VPN_NO_PROXY`。例如指定额外的内网绕过地址，先导出变量，再执行上面的安装代码块：
+Windows 已有历史 backup.json 时，先使用可信 checkout 生成的 `build/client-install.ps1 -Uninstall` 恢复用户环境及历史 WinINet 注册表备份，再执行新版安装。如果旧版曾修改机器级 WinHTTP，先由管理员按备份原文恢复实际原配置，再加 `-LegacyWinHttpRestored` 执行历史用户恢复；脚本不再自动 reset proxy 或猜测原配置。
 
-```bash
-export RK_VPN_NO_PROXY=git.internal,redmine.internal
-```
-
-HTTPS 代理探测要求 CONNECT 成功、TLS 验证结果为 0，且目标返回 2xx 或 3xx。探测失败不会覆盖持久配置。环境文件为 `~/.config/rk-vpn-proxy/env.sh`（0600），配置及备份目录为 0700。生成的环境脚本仅在 Bash 中加载，避免影响使用 `.profile` 的 POSIX Shell。备份位于同目录的 `backups/`。安装器在 `.bashrc`、`.profile` 和已存在的优先登录入口中添加加载块，重复执行不会重复添加。
-
-使用 `source` 可让当前终端生效。不希望影响当前终端时，也可以把下载好的临时文件交给子 Shell 执行（`bash "$tmp"`），只对安装子进程及后续新终端生效；不要使用 `curl ... | bash`，管道会掩盖下载失败的退出码。已有终端也可手动加载：
-
-```bash
-source ~/.config/rk-vpn-proxy/env.sh
-curl -I https://www.google.com
-```
-
-默认 `no_proxy` 包含回环地址和 RFC1918 CIDR，保留用户原条目。配置绕过列表时注意：
-
-- **绕过匹配针对 URL 中的主机名，不看解析出的 IP。** 内网服务若通过域名访问（例如 `codeindex.rock-chips.com` 解析到 10.10.11.5），`10.0.0.0/8` 之类的网段条目不会命中，必须把**域名本身**加入 `no_proxy`（配置文件或 `RK_VPN_NO_PROXY`），推荐带前导点的后缀写法 `.rock-chips.com`，curl、Chromium 和 Python 都按后缀匹配，且同时覆盖裸域名和所有子域名。
-- **curl 7.86.0 之前的版本不支持 NO_PROXY 中的 CIDR 写法**（如 Ubuntu 22.04 自带的 7.81.0），这些网段条目在旧客户端上不生效，访问内网 Git/Gerrit/Redmine 等服务会意外经过代理，并被 Squid 的私网目标 ACL 拒绝（403 ERR_ACCESS_DENIED）。旧版 curl 客户端应把实际内网服务的主机名或 IP 通过 `RK_VPN_NO_PROXY` 或配置文件显式加入 `no_proxy`，并先在客户端验证：
-
-```bash
-curl --version | head -1
-# 替换为真实内网地址；remote_ip 是代理地址说明仍会经过代理，是目标地址则已绕过
-curl -sS -o /dev/null -w '%{http_code} %{remote_ip}\n' --max-time 10 -I https://codeindex.rock-chips.com/
-```
-
-`%{remote_ip}` 比观察 `curl -v` 的 `Trying` 行可靠：它直接给出本次请求实际连接（或经代理连接）的对端地址，脚本里也能直接断言。配置文件中的 `no_proxy` 会被校验，含 `*` 或 `<local>` 的 Windows 通配写法在 Linux 客户端上永远不命中，因此部署时直接拒绝，避免下发一条“看起来配了、实际不生效”的绕过规则。
-
-Windows 系统代理的绕过列表不自动转换 CIDR，应添加具体内网域名/IP；安装器会把 `.example.com` 形式的条目同时写入 `*.example.com`（WinINet/浏览器）和 `.example.com`（curl.exe/WSL）。Git、Java、APT 等应用若另有显式代理配置，应按该应用的实际配置方式处理。
-
-**WSL 注意**：Windows 11 的新版 WSL 默认开启 `autoProxy`，发行版启动时会把 Windows 系统代理及绕过列表原样导入为 WSL 内的 `http_proxy`/`no_proxy`，因此 `10.*`、`<local>` 这类 Windows 通配写法会出现在 `NO_PROXY` 里，而 curl 并不识别它们。在 Windows 绕过列表中加入内网域名（上一种方式，执行 `wsl --terminate <发行版名>` 重启后生效）即可；若希望 WSL 完全改用本项目的 `install.sh`，可在 `%USERPROFILE%\.wslconfig` 中设置 `[wsl2]` 下的 `autoProxy=false`。
-
-推荐使用 SSH 获取同一个安装脚本。核对 SSH 主机密钥，按实际账户执行。下载失败时同样返回非零：
-
-```bash
-tmp=$(mktemp)
-if ssh -o StrictHostKeyChecking=ask proxy_user@172.16.14.233 'cat /usr/local/lib/rk-vpn-proxy/build/client-install.sh' > "$tmp"; then
-    source "$tmp"
-    result=$?
-else
-    echo '下载安装脚本失败' >&2
-    result=1
-fi
-rm -f -- "$tmp"
-test "$result" -eq 0
-```
-
-### Windows / PowerShell
-
-Windows 直接使用同一台 Ubuntu 主机的 HTTP 代理，无需在 Windows 安装 Squid 或公司 VPN 客户端。客户端需要能连接代理和下载端口，并在来源网段白名单内。
-
-脚本使用 Windows PowerShell 5.1 语法，也可在 PowerShell 7 执行；需要系统提供 `curl.exe`。普通用户权限即可配置当前用户。
-
-如果当前提示符是 `C:\Users\hcq>`，先执行 `powershell -NoProfile`，进入提示符以 `PS` 开头的 PowerShell。
-
-有 `ssh.exe` 和代理主机登录权限时，推荐核对主机密钥后通过 SSH 获取安装器（替换实际账号）：
-
-```powershell
-$proxyScript = ssh.exe proxy_user@172.16.14.233 'cat /usr/local/lib/rk-vpn-proxy/build/client-install.ps1'
-if ($LASTEXITCODE -ne 0) { throw "Installer download failed" }; & ([scriptblock]::Create(($proxyScript -join "`n"))) -SystemProxy
-```
-
-信任内网 HTTP 下载链路时，也可执行下面两行，包含终端环境及 Windows 用户代理（供遵循系统代理的浏览器/应用使用）：
-
-```powershell
-$proxyScript = curl.exe --noproxy "*" -fsSL http://172.16.14.233:8089/install.ps1
-if ($LASTEXITCODE -ne 0) { throw "Installer download failed" }; & ([scriptblock]::Create(($proxyScript -join "`n"))) -SystemProxy
-```
-
-只需要 curl/Git 等终端工具时去掉 `-SystemProxy`。可以通过 `-ProxyUrl`、`-TestUrl`、`-NoProxy` 覆盖默认参数，也支持与 Bash 一致的 `RK_VPN_*` 环境变量。需要让 Windows 上的证书吊销检查也能出网时（见下文 `-WinHttpProxy`），在**管理员 PowerShell** 中追加该开关。
-
-安装流程先通过显式代理验证 CONNECT、TLS 及目标的 2xx/3xx 响应。成功后将 `http_proxy`、`https_proxy`、`no_proxy` 写入当前进程及当前用户环境，清除当前用户的 `all_proxy`，最后自动执行 `curl.exe -I` 测试。
-
-Windows 环境变量名不区分大小写。当前 PowerShell 会立即生效；持久配置供新启动的应用继承，已运行的终端、IDE 等可能需要完全退出后重开。Windows PowerShell 5.1 中的 `curl` 可能是命令别名，文档统一使用 `curl.exe`。
-
-`-SystemProxy` 额外配置 HKCU 的 Windows 用户代理，保存并移除当前 PAC URL，通知 WinINet 刷新。它不转发全系统 TCP/UDP。Windows 绕过列表保留原条目并合并具体地址，`no_proxy` 中的 CIDR 不自动转换成 Windows 绕过规则。
-
-`-WinHttpProxy` 额外配置**计算机级 WinHTTP 代理**（`netsh winhttp set proxy`），必须用管理员 PowerShell 执行。仅在主机只能经本代理访问外网时才需要：Windows 的证书吊销检查（cryptnet）走机器级 WinHTTP 而不是用户代理，未配置时 Schannel 类工具（`curl.exe`、部分 PowerShell 版本）会报 `CRYPT_E_REVOCATION_OFFLINE`，而浏览器、Git for Windows（OpenSSL）和 WSL 内的 curl 不受影响。WinHTTP 的绕过列表只接受主机名、通配符和 `<local>`，因此安装器只复制具体地址，跳过 CIDR 与 `.domain` 后缀；`-Uninstall` 会用 `netsh winhttp reset proxy` 还原为直连，并把修改前的原文打印出来供人工核对。
-
-若 Clash Verge 等程序正在接管 Windows 系统代理，应先停止其接管，避免再次覆盖本项目设置。浏览器有独立代理配置或受到策略管理时，需按该应用实际设置处理。
-
-首次修改前的环境变量及所需的 Windows 用户代理设置备份到 `%LOCALAPPDATA%\rk-vpn-proxy\backup.json`。重复安装保留原备份；恢复时执行：
-
-```powershell
-$proxyScript = curl.exe --noproxy "*" -fsSL http://172.16.14.233:8089/install.ps1
-if ($LASTEXITCODE -ne 0) { throw "Installer download failed" }; & ([scriptblock]::Create(($proxyScript -join "`n"))) -Uninstall
-```
-
-恢复后备份归档到同目录的 `restored-*.json`。HTTP 获取代码的信任边界与 Linux 安装方式相同，也可通过 SSH 读取 `/usr/local/lib/rk-vpn-proxy/build/client-install.ps1` 后执行。
-
-接口连通性可以先独立测试：
-
-```powershell
-Test-NetConnection 172.16.14.233 -Port 7897
-curl.exe --proxy http://172.16.14.233:7897 -I https://www.google.com
-```
-
-Windows 注册表、环境变量持久化与备份恢复测试位于 `tests/test-windows.ps1`，CI 分别用 Windows PowerShell 5.1 和 PowerShell 7 执行。本地 Linux 上的 PowerShell 检查仅验证脚本语法，不能替代 Windows 实机验证。
-
-参考：[Microsoft 环境变量说明](https://learn.microsoft.com/en-us/powershell/module/microsoft.powershell.core/about/about_environment_variables)、[Windows curl 说明](https://learn.microsoft.com/windows/curl/)、[WinINet Internet 选项](https://learn.microsoft.com/en-us/windows/win32/wininet/setting-and-retrieving-internet-options)。
+受管服务停止或卸载时恢复用户代理日志，不会重新启用旧远程代理。Windows 当前用户默认 LAN、Bash 用户环境受管，机器级 WinHTTP、独立拨号、GNOME/KDE 及其他应用私有代理需单独核对。
 
 ## 运行维护
 
@@ -197,7 +87,7 @@ systemctl status rk-vpn-proxy-health.service
 systemctl show rk-vpn-proxy-health.service -p Result -p ExecMainStatus
 journalctl -u rk-vpn-proxy-health.service -n 30 --no-pager
 
-# 安装脚本下载服务
+# 签名策略服务
 systemctl status rk-vpn-proxy-installer.service
 
 # 客户端统计（一键入口,见仓库 client-stats.sh）
@@ -264,7 +154,7 @@ ssh -L 17898:127.0.0.1:17898 <user>@<proxy-host>
 
 ### 本地启停控制（供 GMS 等消费方）
 
-`install.sh` 会把固定动作的 `start`/`stop` 处理器安装为 `/usr/local/libexec/rk-vpn-proxy-control-handler`：`start` 先启防火墙再启代理，`stop` 只停代理、保留防火墙的断网保护。消费方（如 GMS Controller）只需用一个 socket 激活单元调用它，运行账号无需 sudo，也不必各自维护命令顺序：
+`install.sh` 会把版本 2 的固定动作控制处理器（start/stop/enable/disable/allow-add/allow-remove）安装为 `/usr/local/libexec/rk-vpn-proxy-control-handler`：`start` 先启防火墙再启代理，`stop` 只停代理、保留防火墙的断网保护。消费方（如 GMS Controller）只需用一个 socket 激活单元调用它，运行账号无需 sudo，也不必各自维护命令顺序：
 
 ```ini
 # <consumer>-vpn-proxy-control.socket / @.service
@@ -280,6 +170,12 @@ StandardOutput=socket
 ```
 
 不要为启停代理另行下发 `systemctl` 的免密 sudo 规则：那等于把代理和生产防护的启停权交给了任意能以该账号执行命令的场景。
+
+### 带宽保护（可选，必须配置实测容量）
+
+控制套接字 v2 增加 `bandwidth-set DOWN UP RESERVE CLIENT_DOWN CLIENT_UP CONNECTIONS`（整数 Mbps、保留百分比、连接数）及 `client-limit IP DOWN UP`（两个 0 恢复默认）。与原六动作共用部署锁。容量未知时不启用保护。更新策略会短暂重启防火墙及运行中的代理；失败恢复原配置，回滚失败停止代理。
+
+内核 nftables 对代理端口的 LAN 双向 TCP 流量实施全局和每 IP 字节令牌桶上限，并限制新建并发连接；VPN 出口另按代理 UID 限制上传，其他 Controller 流量不受这些规则限制。独立健康检查端口不计入；通过正式代理端口的本机连接也受全局预算限制。此方案是丢包式 policing，非 HTB/CAKE 无损整形或严格公平队列；下载依赖 TCP 背压，已进入 VPN 的报文无法撤回。VPN 网卡统计包含所有使用该接口的业务，TCP_INFO 客户端速率是存活连接的估算下限，不能作为计费数据。先测量实际稳定容量再设置预算；不能保证上游 VPN 拥塞、UDP 或外部业务的延迟。
 
 ### 验证
 
@@ -361,8 +257,7 @@ sudo /usr/local/libexec/rk-vpn-proxy-client-control enable 172.16.14.66
 
 GMS Controller 的管理员二次验证后才可调用这些操作。只允许使用安装后的 root-owned
 `/usr/local/libexec/rk-vpn-proxy-client-control`；不得为 GMS 进程赋予任意 `squid`、`systemctl`
-或编辑 `/etc` 的权限。最小 sudoers 规则可分别限定 helper 的 `enable` / `disable` 动作，
-输入通过 GMS API 和 helper 本身双重校验。
+或编辑 `/etc` 的权限。统一通过本地控制套接字调用，不授予 Controller sudo 权限；输入通过 GMS API、协议处理器及 helper 校验。
 
 该开关以**源 IP**为粒度，NAT 后多个用户共享同一 IP 时会一起受影响；
 不会断开设备 VPN、修改 Windows/Ubuntu 系统代理，也不能替代身份认证。
@@ -385,13 +280,82 @@ sudo /usr/local/libexec/rk-vpn-proxy-client-control allow-remove 172.16.14.138
 重新套用 `disabled_clients` 禁用块，同步 UFW 规则，并按 `firewall → proxy` 的顺序重启
 两个服务——逐客户端策略路由在防火墙启动时读入，热加载不足以生效。
 **因此现有代理连接会中断数秒。** 任一步失败都会还原三份文件并再次尝试恢复服务，不会报告成功。
+回滚中的 UFW 同步与重启属于尽力而为：失败只写入 journal，代理继续按已还原的规则为客户端服务；
+只有当快照无法按原内容落盘（未校验的白名单绝不上线）或代理无法回到所需状态时才停止代理，并记录原因。
+失败命令（ufw、Squid、systemd）自身的错误输出会截断后写入 journal，不会进入控制套接字的固定回复。
 
-最小 sudoers 规则在既有两条之外新增：
-
-```sudoers
-GMS_SERVICE_USER ALL=(root) NOPASSWD: /usr/local/libexec/rk-vpn-proxy-client-control allow-add *, /usr/local/libexec/rk-vpn-proxy-client-control allow-remove *
-```
+授权增删使用同一控制套接字，禁止 sudo 回退。
 
 helper 依赖安装时一并部署的 `/usr/local/lib/rk-vpn-proxy/build-installer.py` 与
 `templates/`（渲染）及 `/usr/local/libexec/rk-vpn-proxy-deployment`（UFW 同步）；
 缺失时动作直接失败并提示重新运行 `install.sh`，不会退化为自行拼装的配置。
+
+### VPN 出口带宽监控
+
+统计服务每 5 秒读取配置的 VPN 网卡 RX/TX 字节计数，以单调时钟差分计算 bit/s；首次采样、网卡消失、重建或计数回退时返回未知/采样中，不以 0 冒充正常。可选配置 `vpn_download_mbps`、`vpn_upload_mbps`（Mbps，未设置时利用率未知）。统计包含网卡上的全部流量，不等于代理专用流量；访问日志流量仍是完成请求的时间窗累计。容量是人工配置参考值，不是限流，不执行测速或自动禁用。
+
+控制协议每连接一行 ASCII（最多128字节），capabilities 返回 version=2 与动作列表；start/stop 成功返回 OK，其余四种返回 helper JSON。消费者使用 0600 socket、专用 root systemd 服务和最小可写目录。不要在事务中途因 HTTP 超时强行杀死 helper；结果不确定时刷新状态，不重放写操作。
+
+运行 `sudo bash tests/test-bandwidth-kernel.sh`（仅可创建隔离网络命名空间的 Linux 测试机）验证真实 nft 规则、多个 TCP 客户端和不相关端口；部署锁由 tmpfiles 在重启时创建，GMS 特权服务仅需对该锁文件和必要配置目录可写。此测试不是生产 VPN 链路的稳定容量压测。
+
+CPU 与内存来自 Squid 服务 cgroup v2（CPU 单核为 100%，多核可超过 100%），网络质量复用现有每分钟 HTTPS 健康探测的总耗时。它不是 ICMP RTT 或丢包率；探测失败、过期及不支持 cgroup v2 的主机显示未知，不增加独立流量采集进程。
+
+专项补充：真实内核测试验证单 IP 三条并发连接可建立、第四条受阻，其他 IP 及非代理端口仍可连接。连接上限使用 conntrack 计数，已关闭连接可能在 conntrack 回收前暂时计入，不等同于精确 ESTABLISHED 计数。配置预校验失败不写入文件，应用失败恢复配置与运行时文件，恢复失败时停止代理；控制动作（包括启停）要求同一可信部署锁。
+
+带宽生效状态由现有防火墙 watch 进程提供时间戳与策略摘要证明，统计服务只读取；配置已存在、systemd active 或旧快照均不等同于当前策略已生效。策略变化、证明过期或缺失时返回 unverified，不另启守护进程。
+
+
+### Linux Mihomo 用户级服务（显式启用）
+
+在已通过可信摘要完成 `install-core`、`prepare` 的客户端上，以普通用户（非 sudo）执行：
+
+```bash
+python3 client/mihomo-client.py service-install
+systemctl --user status rk-vpn-mihomo.service
+python3 client/mihomo-client.py service-stop
+python3 client/mihomo-client.py service-start
+python3 client/mihomo-client.py service-restart
+python3 client/mihomo-client.py service-uninstall
+```
+
+服务由 systemd 用户管理器统一托管，登录时启动，异常退出自动重试（60 秒内最多 5 次），停止时清理整个服务控制组。每次启动前执行 Mihomo 配置检查。自定义 --root、--core 必须在所有生命周期操作中保持一致。卸载停止并禁用服务，仅删除本项目生成的单元，保留已验证配置及回退文件；不会修改其他用户的代理环境。用户管理器未运行时命令明确失败，不自动启用 linger 或申请 root 权限。配置 prepare 后仍需显式 restart，尚不代表策略已在运行进程中生效。本步骤尚未将旧安装器迁移至智能分流。
+
+### 签名策略协议（首轮接入，显式配置）
+
+Controller 安装 `python3-cryptography` 后，由管理员在 root 私有目录 `/var/lib/rk-vpn-proxy-deploy` 内生成并保存 Ed25519 私钥 `policy-signing.pem`（root 所有、0600），独立备份私钥及 `policy-version` 单调计数器；仅经可信渠道向客户端分发公钥 PEM。不可经未认证的安装器 HTTP 接口取得初始信任公钥。密钥就绪后通过现有 routing-set 发布操作（可选择当前模式）生成签名包，与配置同文件原子提交。现有访问控制下的 /policy.json 只读发布与当前配置匹配的签名包；不读取私钥。旧版 /mihomo.json 已退役，授权来源返回 410。
+
+Linux / Windows 客户端从可信 checkout 使用同目录的 mihomo-client.py 与 policy_protocol.py，安装 Python cryptography 依赖后：
+
+```bash
+python client/mihomo-client.py prepare --profile-url http://CONTROLLER:8089/policy.json --public-key trusted-public.pem
+````
+
+同一协议校验签名、摘要、单调版本和同版本冲突；已签名注册后拒绝旧的摘要模式及手工回退，回退应由 Controller 发布更高版本。重复同版本允许修复中断的配置物化。当前仍需重启受管进程并单独验证生效；尚未实现周期自动更新、系统自动重启路径的签名一致性门禁、并发客户端更新序列化和密钥轮换，因此不可视为完整生产收口。
+
+### 公共客户端运行时迁移
+
+已通过可信公钥 prepare 的客户端持久化策略 URL。再次执行现有 service-install 将仅识别并替换本项目原有 Linux 用户单元；服务启动公共 Python run 运行时（Windows 可手动使用同一 run）。运行时持有跨平台独占目录锁，从已接受签名包离线恢复配置，默认每 300 秒同步策略，失败 5 至 300 秒指数退避；下载或验证失败不主动停止仍在运行的旧进程。策略成功准备后停止旧子进程并从独立配置快照启动。新版本启动失败不自动降级，交由服务管理器重试。手动 prepare、install-core、install-geodata 须先停止受管运行时。status 的 last_start_observation 仅为历史子进程启动及监听观测，不代表当前运行或远端可信生效证据。已部署旧版 systemd 单元需显式迁移；Windows 登录任务、强制结束时的子进程所有权、Geo 成组版本升级以及安装器仍待闭环。
+
+Geo 数据存储已迁移为 `geo/<固定上游提交>` 目录：同一目录下两个文件全部校验通过才原子发布，已存在版本必须再次匹配固定摘要；旧客户端根目录中摘要一致的数据可迁移复用。公共运行时在校验与启动时选用同一版本目录。此处仅完成固定可信版本的成组存储，Controller 签名策略携带 Geo 更新元数据、动态版本升级及回收仍未接入。
+
+### Windows 用户级生命周期
+
+Windows 与 Linux 共用 service-install/start/stop/restart/uninstall 及 run 入口。Windows 适配器使用当前用户 SID 的交互式、Limited 权限登录任务，配置失败后最多 5 次系统级重启（间隔 1 分钟）。拒绝接管不同路径、所有者或非本项目任务。公共 run 在启动任何子进程前将自身纳入 Windows Job Object（KILL_ON_JOB_CLOSE），无法加入时拒绝启动；父进程被强制结束时系统关闭 Job 句柄并回收其子进程。任务注册不等于运行时就绪，当前仍需独立确认策略及代理配置。Windows 真实登录、任务停止与恢复验收尚待执行。
+
+### 公共安装入口及可恢复用户代理设置
+
+可信 checkout（须保留在稳定路径，含 windows_adapter.py、proxy_settings.py 和 policy_protocol.py）安装 Python cryptography 后，Linux/Windows 可共用 `python client/mihomo-client.py service-install --profile-url <签名策略URL> --public-key <独立可信公钥PEM> --configure-proxy`。可选 `--bootstrap-proxy` 仅用于可信固定内核/Geo 下载。旧模板默认委托本地可信运行时，不从明文 HTTP 引导执行客户端代码，不再创建历史远程代理配置。`--configure-proxy` 在服务启动观测后配置用户环境：Linux Bash 登录/交互启动文件（保留其他用户修改），Windows HKCU Environment（原值和类型恢复），先持久化事务日志。停止或卸载前恢复，独立用户修改冲突时保留日志并报错。重新启用代理需再次执行 service-install --configure-proxy。不会修改 WinINet、WinHTTP、GNOME/KDE 等系统代理；已有历史代理配置须先显式恢复，不自动接管。尚未实现异常掉电后的自动代理恢复、所有应用即时刷新及系统代理完整迁移。
+
+现有特权控制协议新增 routing-domain-add/remove（每次一个合法域名后缀，最长 253 字符；仅该动作帧上限 280 字节），沿用同一部署锁、配置验证和签名发布事务。签名发布时在同一 config.json 保留最近 32 个版本及摘要元数据，非完整不可篡改审计档案；不支持任意旧版本自动回退或密钥轮换。
+
+策略 schema 2 支持 root 签发的有界 release key 委托（epoch、first、last）和签名 Geo manifest（固定上游提交、两个文件摘要）。客户端保留原始可信 root 公钥，拒绝签名 schema 降级、epoch 回退、同版本任何内容冲突。Controller 可在 root 私有目录提供 policy-delegation.json 与 policy-release.pem；当前 root 私钥仍需在 Controller，离线根密钥拆分及紧急撤销尚待完善。管理员可在可信配置中维护 geo_manifest，现有 routing-set 发布签名版本。客户端按签名版本获取固定 GitHub 上游路径的成组数据，策略包变化（包括 Geo 或密钥变化而规则摘要不变）也会重新启动运行进程。旧数据版本暂不自动删除。
+
+公共客户端首次签名注册生成 client-identity.pem 及 client-identity-public.pem，status 输出公钥指纹（原始 Ed25519 公钥 SHA-256）。管理员通过可信渠道核对指纹和公钥，并在 Controller config.json 的 client_identities 映射中登记指纹到 base64 PEM；不使用 IP 作为身份，不自动接受陌生公钥。已登记客户端每 60 秒向同一安装器服务 POST /policy/receipt 发送签名运行观测（版本、完整签名包摘要、单调序列、时间），重复序列、非当前版本和过期观测拒绝。Controller routing-get 提供已登记数量及 150 秒内当前版本观测数。此为经过身份认证的客户端自报监听观测，不是可信硬件证明或逐条路由规则验证。HTTP 不加密，勿传送私钥。尚需完善身份批准 UI、注销/重注册与端到端负载测试。
+
+Windows 新版受管代理事务增加默认 LAN WinINet 原生连接设置（代理模式 flags、服务器、绕过及 PAC URL）的完整读回和恢复，保留已有环境变量日志；禁止机器级代理策略下修改，独立用户修改冲突时不覆盖。当前仅针对默认 LAN 当前用户设置，不修改单独拨号连接及机器级 WinHTTP；Linux 仍为 Bash 用户环境，未统一 GNOME/KDE。旧版 WinHTTP 备份与强制结束后的全局代理自动恢复仍需专项迁移。
+
+委托签名发布支持 Controller 只保存 root-owned policy-root-public.pem、policy-delegation.json 与私有 policy-release.pem，不必部署根私钥。根私钥应保留在离线可信环境，由公共 policy_protocol.delegate 签发新 epoch 的有限版本范围证书。若仍使用旧 root 私钥路径，兼容直接签名；迁移后的客户端拒绝回退到旧 epoch。根公钥自身的紧急轮换仍需独立可信重新注册。身份注册表的密码学验证限制在实际回执路径，不影响隔离防火墙配置 CLI。
+
+HTTP `/install.sh` 和 `/install.ps1` 已退役（授权来源返回 410），客户端只从可信渠道获取本地完整运行时。部署就绪门禁验证签名策略内容与配置一致，未签发时确认明确 404，并验证两个旧脚本端点均为 410。旧 `/mihomo.json` 同样退役（410）；旧摘要客户端必须先完成签名注册。Controller 仅渲染 squid.conf 和 runtime.env，部署事务中清理已知旧安装器及模板文件；本地可信 checkout 的安装和恢复包装器不受影响。回滚快照保留恢复能力。
+
+公共客户端不再写入明文 config.previous.yaml 回退快照；旧文件不参与执行，也不会被盲目删除。恢复以已验证签名包为唯一来源。旧根目录 Geo 文件仅在成组数据校验通过且新版子进程监听启动后，删除与当前可信版本逐字节摘要一致的普通文件；不同摘要、符号链接以及未完成迁移的文件保留。旧版本目录回收不属于此清理步骤。

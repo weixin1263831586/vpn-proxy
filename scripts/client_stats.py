@@ -22,6 +22,8 @@ import datetime
 import ipaddress
 import json
 import os
+import re
+from collections import deque
 from pathlib import Path
 import subprocess
 import sys
@@ -36,7 +38,7 @@ sys.path.insert(0, str(Path(__file__).resolve().parents[1]))
 _deployed_lib = Path("/usr/local/lib/rk-vpn-proxy")
 if _deployed_lib.is_dir():
     sys.path.append(str(_deployed_lib))
-from configuration import load_config
+from configuration import load_config, bandwidth_revision
 
 DEFAULT_LOG = "/var/log/rk-vpn-proxy/access.log"
 DEPLOYED_CONFIG = "/etc/rk-vpn-proxy/config.json"
@@ -618,17 +620,190 @@ def run_tui(config, log_path, window):
     curses.wrapper(draw)
 
 
-def serve(config, log_path, window, bind, port):
+class ProxyResourceSampler:
+    """Read only the Squid service's cgroup v2 counters (not host-wide CPU)."""
+    def __init__(self, root=Path("/sys/fs/cgroup/system.slice/rk-vpn-proxy.service"),
+                 clock=time.monotonic):
+        self.root = root
+        self.clock = clock
+        self.previous = None
+
+    def sample(self):
+        result = {"cpu_percent": None, "memory_bytes": None}
+        try:
+            memory = int((self.root / "memory.current").read_text())
+            if memory >= 0:
+                result["memory_bytes"] = memory
+        except (OSError, ValueError):
+            pass
+        try:
+            fields = dict(line.split() for line in (self.root / "cpu.stat").read_text().splitlines())
+            usec = int(fields["usage_usec"])
+            stamp = self.clock()
+            identity = self.root.stat().st_ino
+            previous = self.previous
+            self.previous = (identity, stamp, usec)
+            if previous and previous[0] == identity and 0 < stamp-previous[1] <= 30 and usec >= previous[2]:
+                result["cpu_percent"] = round((usec-previous[2]) / (stamp-previous[1]) / 10000, 1)
+        except (OSError, ValueError, KeyError):
+            self.previous = None
+        return result
+
+
+def bandwidth_protection(config, path=Path("/run/rk-vpn-proxy-firewall/bandwidth-enforced"), now=None):
+    """Only a fresh guard attestation of this exact configured policy is enforced."""
+    revision = bandwidth_revision(config)
+    if not revision:
+        return {"state": "unconfigured", "revision": None, "time": None}
+    result = {"state": "unverified", "revision": revision, "time": None}
+    try:
+        if path.is_symlink() or path.stat().st_size > 128:
+            return result
+        stamp, actual = path.read_text().split()
+        stamp = int(stamp)
+        age = (time.time() if now is None else now) - stamp
+        if actual == revision and -1 <= age <= 3:
+            result.update(state="enforced", time=stamp)
+    except (OSError, ValueError):
+        pass
+    return result
+
+
+def health_metrics(path=Path("/var/lib/rk-vpn-proxy/probe-metrics"), now=None):
+    """Reuse the existing minute health check; no new external traffic."""
+    result = {"state": "unavailable", "latency_ms": None, "time": None}
+    try:
+        if path.stat().st_size > 128:
+            raise ValueError("Oversized probe record")
+        stamp, success, seconds = path.read_text().strip().split()
+        stamp = int(stamp)
+        age = (time.time() if now is None else now) - stamp
+        if not -5 <= age <= 150 or success not in ("0", "1"):
+            return result
+        result.update(time=stamp, state="failed" if success == "0" else "ready")
+        if success == "1":
+            latency = float(seconds)
+            if not 0 <= latency <= 30:
+                raise ValueError("Invalid health duration")
+            result["latency_ms"] = round(latency*1000)
+        return result
+    except (OSError, ValueError):
+        return {"state": "unavailable", "latency_ms": None, "time": None}
+
+
+class ClientRateSampler:
+    """TCP_INFO deltas of surviving sockets; short closed flows may be missed."""
+    def __init__(self):
+        self.previous = {}
+        self.stamp = None
+
+    def sample(self, port):
+        try:
+            output = subprocess.run(["ss", "-Hntie", "state", "established", "sport", "=", f":{port}"],
+                                    capture_output=True, text=True, check=True, timeout=3).stdout
+            now = time.monotonic()
+            current = {}
+            # ss prints socket metadata on the first line and TCP_INFO on its continuation.
+            for record in re.split(r"\n(?=\S)", output.strip()):
+                head, _, info = record.partition("\n")
+                endpoints = [v for v in head.split() if ":" in v and listen_port(v).isdigit()]
+                cookie = re.search(r"\bsk:([0-9a-f]+)", head)
+                if len(endpoints) < 2 or not cookie:
+                    continue
+                ip = peer_address(endpoints[1])
+                if ip is None or ipaddress.ip_address(ip).is_loopback:
+                    continue
+                sent = re.search(r"\bbytes_acked:(\d+)", info)
+                received = re.search(r"\bbytes_received:(\d+)", info)
+                if sent or received:
+                    current[(ip, endpoints[0], endpoints[1], cookie[1])] = (
+                        int(sent[1]) if sent else 0, int(received[1]) if received else 0)
+            elapsed = now - self.stamp if self.stamp is not None else 0
+            rows = {}
+            if 0 < elapsed <= 30:
+                for key, (sent, received) in current.items():
+                    old = self.previous.get(key)
+                    if old and sent >= old[0] and received >= old[1]:
+                        row = rows.setdefault(key[0], {"down_bps": 0, "up_bps": 0})
+                        row["down_bps"] += round((sent-old[0])*8/elapsed)
+                        row["up_bps"] += round((received-old[1])*8/elapsed)
+            self.previous, self.stamp = current, now
+            return {"state": "ready" if 0 < elapsed <= 30 else "sampling", "clients": rows}
+        except (OSError, ValueError, subprocess.SubprocessError):
+            self.previous, self.stamp = {}, None
+            return {"state": "unavailable", "clients": {}}
+
+
+class BandwidthSampler:
+    """One monotonic sampler per collector, independent of browser requests."""
+    def __init__(self, root=Path("/sys/class/net"), clock=time.monotonic):
+        self.root = root
+        self.clock = clock
+        self.previous = None
+
+    def sample(self, config):
+        iface = config["vpn_interface"]
+        result = {"interface": iface, "rx_bps": None, "tx_bps": None,
+                  "sample_seconds": None,
+                  "download_capacity_mbps": config.get("vpn_download_mbps"),
+                  "upload_capacity_mbps": config.get("vpn_upload_mbps"),
+                  "state": "unavailable", "utilization_percent": None}
+        try:
+            path = self.root / iface
+            identity = (iface, (path / "ifindex").read_text().strip())
+            rx, tx = (int((path / "statistics" / key).read_text())
+                      for key in ("rx_bytes", "tx_bytes"))
+            stamp = self.clock()
+            if rx < 0 or tx < 0:
+                raise ValueError("Invalid counters")
+        except (OSError, ValueError):
+            self.previous = None
+            return result
+        old = self.previous
+        self.previous = (identity, stamp, rx, tx)
+        result["state"] = "sampling"
+        if not old or old[0] != identity:
+            return result
+        elapsed = stamp - old[1]
+        if not 0 < elapsed <= 30 or rx < old[2] or tx < old[3]:
+            return result
+        result.update(state="ready", sample_seconds=round(elapsed, 3),
+                      rx_bps=round((rx - old[2]) * 8 / elapsed),
+                      tx_bps=round((tx - old[3]) * 8 / elapsed))
+        down, up = result["download_capacity_mbps"], result["upload_capacity_mbps"]
+        if down and up:
+            result["utilization_percent"] = round(100 * max(
+                result["rx_bps"] / (down * 1e6),
+                result["tx_bps"] / (up * 1e6)), 1)
+        return result
+
+
+def serve(config, log_path, window, bind, port, config_path=None):
     """Run the dashboard; snapshots are rendered off the accept loop."""
     if bind != "127.0.0.1":
         raise ValueError("Statistics listener must bind to 127.0.0.1")
     state = {"error": "尚未采集"}
     lock = threading.Lock()
+    bandwidth = BandwidthSampler()
+    client_rates = ClientRateSampler()
+    resources = ProxyResourceSampler()
+    history = deque(maxlen=60)
 
     def refresh_loop():
         while True:
             try:
-                snapshot = collect(config, log_path, window)
+                # Reload policy after a successful configuration transaction.
+                current = load_config(config_path) if config_path else config
+                snapshot = collect(current, log_path, window)
+                snapshot["bandwidth"] = bandwidth.sample(current)
+                snapshot["client_rates"] = client_rates.sample(current["proxy_port"])
+                sample = snapshot["bandwidth"]
+                history.append({"time": snapshot["time"], "rx_bps": sample["rx_bps"], "tx_bps": sample["tx_bps"]})
+                snapshot["bandwidth_history"] = list(history)
+                snapshot["bandwidth_policy"] = current.get("bandwidth_policy", {})
+                snapshot["bandwidth_protection"] = bandwidth_protection(current)
+                snapshot["proxy_resources"] = resources.sample()
+                snapshot["proxy_health"] = health_metrics()
             except Exception:
                 # Never serve the previous successful snapshot as fresh on
                 # collector failure; the GMS bridge also checks 'failed'.
@@ -691,7 +866,7 @@ def main():
         port = args.port
         if port is None:
             port = int(os.environ.get("STATS_PORT") or 0) or 17898
-        serve(config, args.log, args.window, args.bind, port)
+        serve(config, args.log, args.window, args.bind, port, args.config)
         return
     snapshot = collect(config, args.log, args.window)
     if args.json:

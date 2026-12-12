@@ -5,9 +5,47 @@
   "health_port": 17897,
   "installer_port": 8089,
   "vpn_interface": "ppp0",
-  "allowed_clients": ["10.10.10.206/32", "172.16.14.66/32"],
+  "allowed_clients": [
+    "10.10.10.206/32",
+    "172.16.14.66/32"
+  ],
   "installer_enabled": true,
-  "dns_nameservers": ["8.8.8.8", "1.1.1.1"],
+  "dns_nameservers": [
+    "8.8.8.8",
+    "1.1.1.1"
+  ],
   "test_url": "https://www.google.com",
-  "no_proxy": ["localhost", "127.0.0.1", "::1", "10.10.10.4", "10.10.10.29", "10.10.10.206", "172.16.14.233", "172.16.14.66", ".rock-chips.com", "10.0.0.0/8", "172.16.0.0/12", "192.168.0.0/16"]
+  "no_proxy": [
+    "localhost",
+    "127.0.0.1",
+    "::1",
+    "10.10.10.4",
+    "10.10.10.29",
+    "10.10.10.206",
+    "172.16.14.233",
+    "172.16.14.66",
+    ".rock-chips.com",
+    "10.0.0.0/8",
+    "172.16.0.0/12",
+    "192.168.0.0/16"
+  ],
+  "routing_policy": {
+    "mode": "smart",
+    "geodata": true,
+    "proxy_domains": [
+      "google.com",
+      "googleapis.com",
+      "gstatic.com",
+      "googleusercontent.com",
+      "github.com",
+      "githubusercontent.com",
+      "githubassets.com",
+      "openai.com",
+      "chatgpt.com",
+      "oaistatic.com",
+      "oaiusercontent.com",
+      "x.ai",
+      "grok.com"
+    ]
+  }
 }

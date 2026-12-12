@@ -1,18 +1,25 @@
 #requires -Version 5.1
 [CmdletBinding()]
 param(
-    [string]$ProxyUrl = @@PROXY_URL@@,
-    [string]$TestUrl = @@TEST_URL@@,
-    [string]$NoProxy = @@NO_PROXY@@,
-    [switch]$SystemProxy,
-    [switch]$WinHttpProxy,
-    [switch]$Uninstall
+    [string]$ManagedRuntime = 'client/mihomo-client.py',
+    [string]$PolicyUrl = @@POLICY_URL@@,
+    [string]$TrustedPublicKey = 'trusted-public.pem',
+    [switch]$Uninstall,
+    [switch]$LegacyWinHttpRestored
 )
-
 $ErrorActionPreference = 'Stop'
-if ([Environment]::OSVersion.Platform -ne [PlatformID]::Win32NT) {
-    throw 'This installer requires Windows. Use install.sh on Linux.'
+if ([Environment]::OSVersion.Platform -ne [PlatformID]::Win32NT) { throw 'This installer requires Windows.' }
+if (-not $Uninstall) {
+    if ($LegacyWinHttpRestored) { throw 'Legacy recovery confirmation is only valid with -Uninstall.' }
+    if (-not (Test-Path -LiteralPath $ManagedRuntime -PathType Leaf) -or
+        -not (Test-Path -LiteralPath $TrustedPublicKey -PathType Leaf)) {
+        throw 'Trusted local runtime and public key required; no settings changed.'
+    }
+    & python.exe $ManagedRuntime service-install --profile-url $PolicyUrl --public-key $TrustedPublicKey --configure-proxy
+    if ($LASTEXITCODE -ne 0) { throw 'Managed client installation failed.' }
+    return
 }
+# Restore-only compatibility for previously installed legacy clients.
 $stateDirectory = Join-Path $env:LOCALAPPDATA 'rk-vpn-proxy'
 $backupPath = Join-Path $stateDirectory 'backup.json'
 $registryPath = 'HKCU:\Software\Microsoft\Windows\CurrentVersion\Internet Settings'
@@ -44,33 +51,14 @@ namespace RKVPN {
         'Environment', 2, 2000, [ref]$result)
 }
 
-function Get-RKRegistryState {
-    $values = [ordered]@{}
-    $key = if (Test-Path $registryPath) { Get-Item $registryPath } else { $null }
-    foreach ($name in $registryNames) {
-        $present = $null -ne $key -and $key.GetValueNames() -contains $name
-        $values[$name] = [ordered]@{
-            Present = $present
-            Kind = if ($present) { $key.GetValueKind($name).ToString() } else { $null }
-            Value = if ($present) {
-                $key.GetValue($name, $null, [Microsoft.Win32.RegistryValueOptions]::DoNotExpandEnvironmentNames)
-            } else { $null }
-        }
-    }
-    return $values
-}
-
-function Save-RKState($State) {
-    [void][IO.Directory]::CreateDirectory($stateDirectory)
-    $temporary = "$backupPath.tmp"
-    $State | ConvertTo-Json -Depth 8 | Set-Content -LiteralPath $temporary -Encoding UTF8
-    Move-Item -LiteralPath $temporary -Destination $backupPath -Force
-}
-
 if ($Uninstall) {
     if (-not (Test-Path -LiteralPath $backupPath)) { throw "No backup found: $backupPath" }
     $state = Get-Content -LiteralPath $backupPath -Raw | ConvertFrom-Json
     if ($state.Version -ne 1) { throw 'Unsupported backup format.' }
+    if ($state.WinHttpProxyChanged -and -not $LegacyWinHttpRestored) {
+        Write-Host $state.WinHttpProxyBefore
+        throw 'Restore the saved machine-wide WinHTTP state with an administrator first, then rerun with -LegacyWinHttpRestored. No user settings changed.'
+    }
     foreach ($name in $environmentNames) {
         [Environment]::SetEnvironmentVariable($name, $state.Environment.$name.User, 'User')
         [Environment]::SetEnvironmentVariable($name, $state.Environment.$name.Process, 'Process')
@@ -86,15 +74,6 @@ if ($Uninstall) {
             }
         }
     }
-    if ($state.WinHttpProxyChanged) {
-        # The machine-wide WinHTTP state was changed with -WinHttpProxy; restore
-        # direct access and show the previous text for manual reconciliation.
-        [void](& netsh.exe winhttp reset proxy)
-        if ($state.WinHttpProxyBefore) {
-            Write-Host "Previous WinHTTP configuration (restore manually if it was not direct access):"
-            Write-Host $state.WinHttpProxyBefore
-        }
-    }
     Notify-RKProxyChange ([bool]$state.SystemProxyChanged)
     $archive = Join-Path $stateDirectory ("restored-{0}.json" -f [Guid]::NewGuid().ToString('N'))
     Move-Item -LiteralPath $backupPath -Destination $archive
@@ -102,114 +81,3 @@ if ($Uninstall) {
     return
 }
 
-if (-not $PSBoundParameters.ContainsKey('ProxyUrl') -and $env:RK_VPN_PROXY_URL) { $ProxyUrl = $env:RK_VPN_PROXY_URL }
-if (-not $PSBoundParameters.ContainsKey('TestUrl') -and $env:RK_VPN_TEST_URL) { $TestUrl = $env:RK_VPN_TEST_URL }
-if (-not $PSBoundParameters.ContainsKey('NoProxy') -and $env:RK_VPN_NO_PROXY) { $NoProxy = $env:RK_VPN_NO_PROXY }
-$proxyUri = [Uri]$ProxyUrl
-if (-not $proxyUri.IsAbsoluteUri -or $proxyUri.Scheme -notin @('http', 'https') -or
-    $proxyUri.UserInfo -or $proxyUri.AbsolutePath -ne '/' -or $proxyUri.Query -or $proxyUri.Fragment) {
-    throw 'Expected an HTTP(S) proxy URL without credentials or a path.'
-}
-if (([Uri]$TestUrl).Scheme -ne 'https') { throw 'TestUrl must use HTTPS.' }
-if ($SystemProxy -and $proxyUri.Scheme -ne 'http') { throw 'SystemProxy requires an http:// proxy URL.' }
-if ($WinHttpProxy) {
-    if ($proxyUri.Scheme -ne 'http') { throw 'WinHttpProxy requires an http:// proxy URL.' }
-    # WinHTTP is machine-wide, so this cannot be a per-user setting.
-    $identity = [Security.Principal.WindowsIdentity]::GetCurrent()
-    if (-not ([Security.Principal.WindowsPrincipal]$identity).IsInRole(
-            [Security.Principal.WindowsBuiltInRole]::Administrator)) {
-        throw 'WinHttpProxy changes the machine-wide WinHTTP proxy and requires an elevated PowerShell.'
-    }
-}
-[void](Get-Command curl.exe -ErrorAction Stop)
-
-Write-Host "Checking proxy: $ProxyUrl"
-# Empty native-command arguments differ between Windows PowerShell and PS7.
-# Temporarily clear no_proxy instead of passing --noproxy with an empty value.
-$previousNoProxy = [Environment]::GetEnvironmentVariable('no_proxy', 'Process')
-try {
-    [Environment]::SetEnvironmentVariable('no_proxy', $null, 'Process')
-    $metrics = & curl.exe --silent --show-error --fail --proxy $ProxyUrl `
-        --connect-timeout 20 --max-time 45 --retry 2 --retry-delay 2 --retry-max-time 90 `
-        --retry-connrefused --head --output NUL --write-out '%{http_connect} %{http_code} %{ssl_verify_result}' $TestUrl
-    $curlExit = $LASTEXITCODE
-} finally {
-    [Environment]::SetEnvironmentVariable('no_proxy', $previousNoProxy, 'Process')
-}
-if ($curlExit -ne 0 -or "$metrics" -notmatch '^200 [23][0-9][0-9] 0$') {
-    throw "Proxy verification failed (curl=$curlExit, metrics=$metrics); settings were not changed."
-}
-
-if (Test-Path -LiteralPath $backupPath) {
-    $state = Get-Content -LiteralPath $backupPath -Raw | ConvertFrom-Json
-    if ($state.Version -ne 1) { throw 'Unsupported backup format.' }
-} else {
-    $originalEnvironment = [ordered]@{}
-    foreach ($name in $environmentNames) {
-        $originalEnvironment[$name] = [ordered]@{
-            User = [Environment]::GetEnvironmentVariable($name, 'User')
-            Process = [Environment]::GetEnvironmentVariable($name, 'Process')
-        }
-    }
-    $state = [pscustomobject]@{ Version = 1; Environment = $originalEnvironment; SystemProxyChanged = $false; InternetSettings = $null }
-}
-if ($SystemProxy -and -not $state.SystemProxyChanged) {
-    $state.InternetSettings = Get-RKRegistryState
-    $state.SystemProxyChanged = $true
-}
-Save-RKState $state
-
-$bypass = [System.Collections.Generic.List[string]]::new()
-$seen = [System.Collections.Generic.HashSet[string]]::new([StringComparer]::OrdinalIgnoreCase)
-$existingNoProxy = if ($previousNoProxy) { $previousNoProxy } else { [Environment]::GetEnvironmentVariable('no_proxy', 'User') }
-foreach ($item in (@($existingNoProxy -split ',') + @($NoProxy -split ',') + @('localhost', '127.0.0.1', '::1', $proxyUri.DnsSafeHost))) {
-    $item = $item.Trim()
-    if ($item -and $seen.Add($item)) { $bypass.Add($item) }
-}
-$settings = @{ http_proxy = $ProxyUrl; https_proxy = $ProxyUrl; no_proxy = ($bypass -join ','); all_proxy = $null }
-foreach ($name in $environmentNames) {
-    [Environment]::SetEnvironmentVariable($name, $settings[$name], 'User')
-    [Environment]::SetEnvironmentVariable($name, $settings[$name], 'Process')
-}
-if ($SystemProxy) {
-    if (-not (Test-Path $registryPath)) { [void](New-Item -Path $registryPath -Force) }
-    $current = Get-Item $registryPath
-    # Bypass entries are matched against the URL host name, never the resolved
-    # address, so internal services reached by name need their domain listed.
-    # WinINet-style lists want *.example.com; curl, Chromium and the WSL
-    # autoProxy import match the leading-dot form, so emit both for domains.
-    $windowsBypass = @($current.GetValue('ProxyOverride', '') -split ';') + @('<local>') +
-        @($bypass | Where-Object { $_ -notmatch '/' } | ForEach-Object { if ($_.StartsWith('.')) { "*$($_)" }; $_ })
-    $windowsBypass = $windowsBypass | Where-Object { $_ } | Select-Object -Unique
-    [void](New-ItemProperty -Path $registryPath -Name ProxyEnable -Value 1 -PropertyType DWord -Force)
-    [void](New-ItemProperty -Path $registryPath -Name ProxyServer -Value $proxyUri.Authority -PropertyType String -Force)
-    [void](New-ItemProperty -Path $registryPath -Name ProxyOverride -Value ($windowsBypass -join ';') -PropertyType String -Force)
-    Remove-ItemProperty -Path $registryPath -Name AutoConfigURL -ErrorAction SilentlyContinue
-}
-if ($WinHttpProxy) {
-    # Certificate revocation lookups go through the machine-wide WinHTTP proxy,
-    # not the WinINet user proxy. Hosts that only reach the internet through the
-    # proxy otherwise fail Schannel tools (curl.exe) with
-    # CRYPT_E_REVOCATION_OFFLINE while browsers keep working.
-    if (-not $state.WinHttpProxyChanged) {
-        $state | Add-Member -NotePropertyName WinHttpProxyBefore -Force `
-            -NotePropertyValue ((& netsh.exe winhttp show proxy) -join "`n")
-        $state | Add-Member -NotePropertyName WinHttpProxyChanged -NotePropertyValue $true -Force
-        Save-RKState $state
-    }
-    # WinHTTP understands host names, wildcards and <local> only; CIDRs and
-    # leading-dot domain suffixes are not bypass entries there.
-    $winHttpBypass = (@('<local>') + @($bypass | Where-Object {
-        $_ -notmatch '/' -and -not $_.StartsWith('.')
-    })) -join ';'
-    & netsh.exe winhttp set proxy "proxy-server=$($proxyUri.Authority)" "bypass-list=$winHttpBypass" | Out-Null
-    if ($LASTEXITCODE -ne 0) { throw 'netsh winhttp set proxy failed.' }
-    Write-Host "Installed machine-wide WinHTTP proxy: $($proxyUri.Authority)"
-}
-Notify-RKProxyChange ([bool]$SystemProxy)
-Write-Host "Installed current-user proxy: $ProxyUrl"
-Write-Host "Backup: $backupPath"
-Write-Host 'New applications inherit the user environment. Restart existing terminals/apps if needed.'
-Write-Host "Testing: curl.exe -I $TestUrl"
-& curl.exe -I --connect-timeout 20 --max-time 45 --retry 2 --retry-delay 2 --retry-max-time 90 --retry-connrefused $TestUrl
-if ($LASTEXITCODE -ne 0) { throw 'Final environment-proxy test failed; use -Uninstall to restore the backup if needed.' }
